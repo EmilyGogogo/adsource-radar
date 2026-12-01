@@ -8,7 +8,6 @@
 !/requirements.txt
 !/requirements-cloud.txt
 !/requirements-vision-local.txt
-!/一键启动.command
 __pycache__/
 *.pyc
 .DS_Store
