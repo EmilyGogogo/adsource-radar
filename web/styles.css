@@ -115,7 +115,6 @@ tr.row.ck td{background:#F2F6FF}
 .rv .acts{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:10px}
 .rv .acts button{justify-content:center}
 .rv .acts .full{grid-column:1/3}
-.detail-footer{display:flex;justify-content:flex-end;margin-top:14px}
 .fix{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}
 .fix .alt{width:118px;border:1px solid #EBEDF0;border-radius:8px;overflow:hidden;font-size:11px;background:#fff}
 .fix .alt img{display:block;width:100%;height:80px;object-fit:cover}
