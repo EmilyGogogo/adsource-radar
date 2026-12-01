@@ -6,9 +6,10 @@ import re
 import secrets
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from PIL import Image, UnidentifiedImageError
 
@@ -45,9 +46,18 @@ class RadarServer(ThreadingHTTPServer):
         self.state_path = data_dir / "workspace.json"
         self.state_lock = threading.Lock()
         self.work_lock = threading.BoundedSemaphore(4)
+        self.progress, self.progress_lock = {}, threading.Lock()
         self.token = secrets.token_urlsafe(24)
         port = self.server_address[1]
         self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    def report(self, material_id, stage, done=0, total=0):
+        """Current step of a running scan, read by the web UI's progress bar."""
+        with self.progress_lock:
+            entry = self.progress.setdefault(material_id, {"started": time.time()})
+            if entry.get("stage") != stage:
+                entry["stageAt"] = time.time()
+            entry.update(stage=stage, done=done, total=total)
 
     def read_state(self):
         with self.state_lock:
@@ -158,6 +168,12 @@ class Handler(BaseHTTPRequestHandler):
             if path in STATIC:
                 name, kind = STATIC[path]
                 return self.reply((WEB / name).read_bytes(), kind)
+            if path == "/api/progress":
+                ids = parse_qs(urlsplit(self.path).query).get("ids", [""])[0].split(",")[:50]
+                now = time.time()
+                with self.server.progress_lock:
+                    return self.response({i: {**p, "elapsed": round(now - p["started"], 1), "stageElapsed": round(now - p["stageAt"], 1)}
+                                          for i, p in self.server.progress.items() if i in ids})
             if path == "/api/workspace":
                 return self.response({**self.server.read_state(), "token": self.server.token, "capabilities": enabled()})
             if path.startswith("/image/"):
@@ -206,22 +222,31 @@ class Handler(BaseHTTPRequestHandler):
             key, engines = self.server.policy(p.get("material"), p.get("user"), {"audit", "legal"} if research else {"audit", "ops", "design"})
             if not KEY.fullmatch(key):
                 raise RequestError("素材编号无效")
-            with self.server.work_lock:
-                data = (self.server.assets / (key + ".source")).read_bytes()
-                image = image_from(data)
-                if not research:
-                    return self.response(scan(data, image, engines, self.server.references))
+            material = p.get("material")
+            if not research:
+                self.server.report(material, "排队等待")
+            try:
+                with self.server.work_lock:
+                    data = (self.server.assets / (key + ".source")).read_bytes()
+                    image = image_from(data)
+                    if not research:
+                        return self.response(scan(data, image, engines, self.server.references,
+                                                  lambda *a: self.server.report(material, *a)))
 
-                def box(values):
-                    if not isinstance(values, list) or len(values) != 4 or not all(type(n) is int for n in values):
-                        return None
-                    x, y, w, h = values
-                    return bounded_box(x, y, x+w, y+h, image.width, image.height)
-                bbox, label = box(p.get("bbox")), p.get("label")
-                if not bbox or label not in LABELS:
-                    raise RequestError("元素框或类型无效")
-                boxes = [b for b in (box(values) for values in p.get("foreground", [])[:14]) if b]
-                return self.response(inspect_element(image, {"label": label, "bbox": bbox}, engines, self.server.references, boxes))
+                    def box(values):
+                        if not isinstance(values, list) or len(values) != 4 or not all(type(n) is int for n in values):
+                            return None
+                        x, y, w, h = values
+                        return bounded_box(x, y, x+w, y+h, image.width, image.height)
+                    bbox, label = box(p.get("bbox")), p.get("label")
+                    if not bbox or label not in LABELS:
+                        raise RequestError("元素框或类型无效")
+                    boxes = [b for b in (box(values) for values in p.get("foreground", [])[:14]) if b]
+                    return self.response(inspect_element(image, {"label": label, "bbox": bbox}, engines, self.server.references, boxes))
+            finally:
+                if not research:
+                    with self.server.progress_lock:
+                        self.server.progress.pop(material, None)
         raise RequestError("未找到请求的资源", 404)
 
     def run_request(self):

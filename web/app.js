@@ -558,7 +558,7 @@ function renderList() {
 }
 function rowHTML(m) {
   const done = m.status === 'done', ev = evalMat(m);
-  const st = { failed: '<span class="tg orange">筛查未完成</span>', queued: '<span class="muted">排队中</span>', splitting: '<span class="spin"></span> 元素拆分中', searching: '<span class="spin"></span> 逐元素检索中' }[m.status];
+  const st = { failed: '<span class="tg orange">筛查未完成</span>', queued: '<span class="muted">排队中</span>', splitting: '<span class="spin"></span> 元素拆分中', searching: `<span class="spin"></span> <span data-stage="${esc(m.id)}">${esc(stageText(m.progress))}</span>` }[m.status];
   const kinds = {}; ev.items.forEach(i => { kinds[i.kind] = Math.max(kinds[i.kind] || 0, i.lv); });
   const exp = done ? expiring(m) : [];
   const file = `${esc(m.file)} ${m.version > 1 ? tg('v' + m.version, 'blue') : ''} ${m.demo ? tg('示例', 'orange') : ''}`;
@@ -642,7 +642,7 @@ function renderDetail() {
     $('#app').innerHTML = `<div class="card empty"><b>${esc(mat.file)} 筛查未完成</b><p>${esc(mat.error)}</p><button data-act="back">‹ 返回工作台</button> ${can('upload') ? '<button class="primary" data-act="retry">重新筛查</button>' : ''} ${deleteButton}</div>`;
     return;
   }
-  if (mat.status !== 'done') { $('#app').innerHTML = `<div class="card empty"><div class="i"><span class="spin"></span></div>${esc(mat.file)} 正在处理中…<br><br><button data-act="back">‹ 返回工作台</button> ${deleteButton}</div>`; return; }
+  if (mat.status !== 'done') { $('#app').innerHTML = `<div class="card empty"><div class="i"><span class="spin"></span></div>${esc(mat.file)} ${mat.status === 'searching' ? `<span data-stage="${esc(mat.id)}">${esc(stageText(mat.progress))}</span>` : '正在处理中…'}<br><br><button data-act="back">‹ 返回工作台</button> ${deleteButton}</div>`; return; }
   const ev = evalMat(mat), ro = !editor(), R = mat.review;
   const order = [...mat.elements].sort((a, b) => (b.bbox[2] * b.bbox[3]) - (a.bbox[2] * a.bbox[3]));
   if (!mat.elements.find(e => e.id === state.sel)) state.sel = (ev.sus[0] || mat.elements[0])?.id;
@@ -1288,14 +1288,45 @@ function startBatch() {
     Object.assign(batch, { total: 0, done: 0, start: Date.now(), doneAt: 0 });
   }
 }
-const batchOn = () => batch.total > 0 && (uploading || batch.done < batch.total);
+const BATCH_LINGER = 6000;  // 完成后保留进度卡片的时长
+const batchOn = () => batch.total > 0 && (uploading || batch.done < batch.total || Date.now() - (batch.doneAt || 0) < BATCH_LINGER);
+// 服务端（/api/progress）报告的当前步骤：排队等待 → 正在拆分元素 → 正在检索并比对来源 n/m
+function stageText(p) {
+  if (!p) return '正在提交筛查';
+  if (p.total) return `${p.stage} ${p.done}/${p.total}`;
+  return p.stage + (p.stageElapsed >= 1 ? `（${Math.floor(p.stageElapsed)} 秒）` : '');
+}
+// 单张进度：拆分阶段按 9 秒上限推进前一半，检索阶段按已完成元素推进后一半
+function stageFrac(p) {
+  if (!p || p.stage === '排队等待') return 0;
+  if (p.total) return 0.5 + 0.5 * p.done / p.total;
+  return 0.5 * Math.min(p.stageElapsed / 9, 0.95);
+}
+const fmtSec = sec => sec >= 60 ? `${Math.floor(sec / 60)}分${String(sec % 60).padStart(2, '0')}秒` : `${sec}秒`;
 function batchHTML() {
-  const pct = batch.total ? Math.round(batch.done / batch.total * 100) : 0;
-  const sec = Math.max(0, Math.floor((Date.now() - batch.start) / 1000));
-  const el = sec >= 60 ? `${Math.floor(sec / 60)}分${String(sec % 60).padStart(2, '0')}秒` : `${sec}秒`;
+  const active = materials.filter(m => m.status === 'searching');
+  const finished = batch.done >= batch.total && !uploading;
+  const pct = finished ? 100 : batch.total ? Math.min(99, Math.floor((batch.done + active.reduce((a, m) => a + stageFrac(m.progress), 0)) / batch.total * 100)) : 0;
+  const sec = Math.max(0, Math.floor(((finished && batch.doneAt ? batch.doneAt : Date.now()) - batch.start) / 1000));
   const wait = batch.total - batch.done - running;
-  return `<div style="display:flex;justify-content:space-between;font-size:13px"><b>批量筛查进度 · ${pct}%</b><span class="muted">已完成 ${batch.done}/${batch.total}${running ? ` · 筛查中 ${running}` : ''}${wait > 0 ? ` · 排队 ${wait}` : ''}${uploading ? ' · 上传中' : ''} · 已用时 ${el}</span></div>
-    <div class="bar"><i style="width:${pct}%"></i></div>`;
+  const title = finished ? (batch.total > 1 ? '批量筛查完成' : '筛查完成') : (batch.total > 1 ? '批量筛查进度' : '筛查进度');
+  const rows = active.slice(0, 4).map(m => `<div class="muted" style="font-size:12px;display:flex;gap:8px;margin-top:4px"><span class="spin"></span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.file)}</span><span>${esc(stageText(m.progress))}</span></div>`).join('');
+  return `<div style="display:flex;justify-content:space-between;font-size:13px"><b>${title} · ${pct}%</b><span class="muted">已完成 ${batch.done}/${batch.total}${running ? ` · 筛查中 ${running}` : ''}${wait > 0 ? ` · 排队 ${wait}` : ''}${uploading ? ' · 上传中' : ''} · ${finished ? '用时' : '已用时'} ${fmtSec(sec)}</span></div>
+    <div class="bar"><i style="width:${pct}%"></i></div>${finished ? '' : rows}${active.length > 4 ? `<div class="muted" style="font-size:12px;margin-top:4px">另有 ${active.length - 4} 张筛查中</div>` : ''}`;
+}
+let progressBusy = false;
+async function pollProgress() {
+  const active = materials.filter(m => m.status === 'searching' && !m.demo);
+  if (progressBusy || !active.length) return;
+  progressBusy = true;
+  try {
+    const data = await api('/api/progress?ids=' + encodeURIComponent(active.map(m => m.id).join(',')));
+    for (const m of active) if (data[m.id]) m.progress = data[m.id];
+  } catch { /* 进度只用于展示，查询失败时保留上一次的状态 */ }
+  finally { progressBusy = false; }
+  for (const m of active) document.querySelectorAll(`[data-stage="${CSS.escape(m.id)}"]`).forEach(n => { n.textContent = stageText(m.progress); });
+  const box = document.getElementById('batch-prog');
+  if (box) box.innerHTML = batchHTML();
 }
 let batchTimer = 0;
 function tickBatch() {
@@ -1306,6 +1337,7 @@ function tickBatch() {
     return;
   }
   if (box) box.innerHTML = batchHTML();
+  pollProgress();
   if (!batchTimer) batchTimer = setInterval(tickBatch, 1000);
 }
 async function addFiles(entries, ctx) {
@@ -1361,6 +1393,7 @@ function pump() {
 async function processOne(m, user) {
   m.status = 'searching';
   delete m.error;
+  delete m.progress;
   render();
   try {
     await saveWorkspace();
@@ -1372,6 +1405,8 @@ async function processOne(m, user) {
     m.status = 'failed';
     m.error = error.message;
     m.audit.unshift(sys(Date.now(), '筛查未完成', m.error));
+  } finally {
+    delete m.progress;  // 仅用于筛查中的展示，不写入工作区
   }
 }
 

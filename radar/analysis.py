@@ -8,7 +8,7 @@ import os
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from functools import lru_cache
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
@@ -215,7 +215,7 @@ def hy4(content):
         "thinking": {"type": "disabled"},
         "max_tokens": 2000,
         "stream": False,
-    }, auth=False, bearer=key, timeout=45)
+    }, auth=False, bearer=key, timeout=20)
     return json.loads(data["choices"][0]["message"]["content"])["elements"]
 
 
@@ -366,7 +366,13 @@ def semantic_split(content, w, h, engines, caps):
     return [], warnings, []
 
 
-def split(image, engines):
+# Hy4 / Gemini splitting runs on its own pool so that a slow call can be abandoned (it finishes in the
+# background) instead of holding up the scan.
+SPLIT_POOL = ThreadPoolExecutor(max_workers=8)
+SPLIT_TIMEOUT = float(os.getenv("RADAR_SPLIT_TIMEOUT", "9"))
+
+
+def split(image, engines, progress=lambda *a: None):
     caps = enabled()
     w, h = image.size
     small = image.copy()
@@ -374,10 +380,16 @@ def split(image, engines):
     content = encoded(small)
     discovered, warnings, used = [], [], []
     with ThreadPoolExecutor(max_workers=3) as pool:
-        g = pool.submit(semantic_split, content, w, h, engines, caps)
+        g = SPLIT_POOL.submit(semantic_split, content, w, h, engines, caps)
         bd = pool.submit(baidu_recognize, content) if "baidu" in engines and caps["baidu"] else None
         v = pool.submit(vision, content, ("OBJECT_LOCALIZATION", "FACE_DETECTION", "LOGO_DETECTION", "TEXT_DETECTION")) if "google" in engines and caps["google"] else None
-        discovered, warnings, used = g.result()
+        try:
+            # With Google Vision boxes to fall back on, don't wait more than SPLIT_TIMEOUT for the semantic split.
+            discovered, warnings, used = g.result(timeout=SPLIT_TIMEOUT if v else None)
+        except FutureTimeout:
+            progress("拆分超时，改用 Google Vision 的框")
+            discovered, used = [], []
+            warnings = [f"元素拆分超过 {SPLIT_TIMEOUT:g} 秒，本次改用 Google Vision 的物体 / 人脸框，拆分可能较粗，可在详情中补框后重新检索。"]
         if v:
             try:
                 ann = v.result()
@@ -609,11 +621,13 @@ def inspect_element(image, e, engines, folder, foreground=(), timing=None):
     return result
 
 
-def scan(data, image, engines, folder):
+def scan(data, image, engines, folder, progress=lambda stage, done=0, total=0: None):
+    """Split, search and verify one image. ``progress(stage, done, total)`` reports the current step."""
     start = time.monotonic()
     meta = metadata(data)
     timing, timing_lock = {}, threading.Lock()
     foreground = []
+    count = {"done": 0, "total": 0}
 
     def search(e):
         if e.get("skip"):
@@ -622,17 +636,24 @@ def scan(data, image, engines, folder):
         result = inspect_element(image, e, engines, folder, foreground, own)
         with timing_lock:
             timing["cmp"] = timing.get("cmp", 0) + own.get("cmp", 0)
+            count["done"] += 1
+            if count["total"]:
+                progress("正在检索并比对来源", count["done"], count["total"])
         return {**e, **result}
 
     with ThreadPoolExecutor(max_workers=8) as exec_pool:
+        progress("正在拆分元素")
         # The whole image needs no element boxes, so it is searched while the image is being split.
         whole = exec_pool.submit(search, element("整图", [0, 0, *image.size]))
-        els, warnings, used, keywords = split(image, engines)
+        els, warnings, used, keywords = split(image, engines, progress)
         split_end = time.monotonic()
         foreground.extend(e["bbox"] for e in els)
         plan(els, *image.size)
         if foreground:
             els.insert(0, element("背景图", [0, 0, *image.size]))
+        with timing_lock:
+            count["total"] = 1 + sum(not e.get("skip") for e in els)
+            progress("正在检索并比对来源", count["done"], count["total"])
         els = [whole.result()] + list(exec_pool.map(search, els))
     if keywords:
         els[0]["note"] = "百度识图内容识别：" + "、".join(keywords)
