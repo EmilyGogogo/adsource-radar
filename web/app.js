@@ -125,6 +125,16 @@ function classify(url, mat) {
   return hit ? { type: hit[1], name: hit[2], host } : { type: 'other', name: host, host };
 }
 const STOCK_KW = [['gettyimages', 'Getty Images'], ['getty images', 'Getty Images'], ['istock', 'iStock'], ['shutterstock', 'Shutterstock'], ['vcg', '视觉中国'], ['视觉中国', '视觉中国'], ['adobe stock', 'Adobe Stock'], ['alamy', 'Alamy'], ['123rf', '123RF'], ['dreamstime', 'Dreamstime']];
+// 转载站常保留图库原文件名（如 …/shutterstock_2740259327-scaled.jpg）：本机比对确认为同一图片时，据此追溯图库来源
+const STOCK_FILES = [[/shutterstock[_-](\d{6,})/i, 'shutterstock.com', 'Shutterstock'], [/gettyimages[_-](\d{6,})/i, 'gettyimages.com', 'Getty Images'],
+  [/istock(?:photo)?[_-](\d{6,})/i, 'istockphoto.com', 'iStock（Getty 旗下）'], [/adobestock[_-](\d{6,})/i, 'stock.adobe.com', 'Adobe Stock'], [/\b(VCG\d{10,})/i, 'vcg.com', '视觉中国']];
+function stockByFile(m) {
+  for (const u of [m.url, m.imageUrl]) for (const [re, host, name] of STOCK_FILES) {
+    const hit = u && decodeURIComponent(u.split('?')[0]).match(re);
+    if (hit) return { host, name, id: hit[1], src: u };
+  }
+  return null;
+}
 const FREE_FONTS = ['思源黑体', '思源宋体', '阿里巴巴普惠体', '站酷高端黑', 'HarmonyOS Sans'];
 
 /* ================= 授权台账 ================= */
@@ -213,6 +223,16 @@ function evalEl(e, mat, r = ruleOf(mat.ruleVer)) {
     }
     if (!mat.demo && m.mt === '相似图' && !m.verified) { notes.push(`${c.name} 仅为视觉相似线索（${s}）`); continue; }
     const relation = mat.demo ? SAME[m.mt] : m.verified ? '经本机比对确认为同一图片' : `被检索引擎标注为${m.mt}`;
+    const via = !mat.demo && m.verified && c.type !== 'stock' ? stockByFile(m) : null;
+    if (via) {
+      const l = imgLic(mat, via.host, via.src), iss = l ? scopeIssues(l, mat) : [];
+      if (l && !iss.length) { notes.push(`${via.name} 图片 ${l.asset} 已匹配授权 ${l.no}（经「${c.name}」上的转载追溯）`); continue; }
+      const tail = l ? `；虽有授权 ${l.no}，但${iss.join('；')}` : '，未找到对应授权';
+      items.push({ lv: s >= r.H || l ? 2 : s >= r.M ? 1 : 0, kind: 'copyright', remedy: 'buy', m,
+        text: `与「${c.name}」上的图片${relation}（${scoreName(m)} ${s}），其文件名显示来自 ${via.name}（图片 ID ${via.id}）${tail}`,
+        csvText: `疑似使用 ${via.name} 图片 ${via.id}（经转载网站追溯）${tail}` });
+      continue;
+    }
     if (c.type === 'stock') {
       const l = imgLic(mat, c.host, m.url);
       if (l) {
@@ -256,7 +276,7 @@ function evalMat(mat, r = ruleOf(mat.ruleVer)) {
     if (f[2] === 'author') { lv = Math.max(lv, 1); items.push({ lv: 1, kind: 'copyright', remedy: 'verify', meta: true, text: `文件元数据含摄影师署名「${f[1]}」，需核实是否取得授权` }); }
   }
   items.sort((a, b) => b.lv - a.lv);
-  if (!mat.demo && lv === 0 && mat.elements.some(e => !e.searchedWeb)) lv = -2;
+  if (!mat.demo && lv === 0 && mat.elements.some(e => !e.searchedWeb && !e.skip)) lv = -2;
   return { lv, items, sus };
 }
 function summary(ev) {
@@ -735,7 +755,7 @@ function evidenceHTML(mat, e) {
     <div class="info">
       <div class="row1"><b style="font-size:16px">${manual ? '' : esc(e.label)}</b>
         ${manual ? `<select data-act="label" data-eid="${e.id}" ${ro ? 'disabled' : ''} title="人工补框的元素请选择类型">${Object.keys(COLORS).map(k => `<option ${k === e.label ? 'selected' : ''}>${k}</option>`).join('')}</select>` : ''}
-        ${ee.lv >= 0 ? (!mat.demo && ee.lv === 0 && !e.searchedWeb ? rk(-2) : rk(ee.lv)) : '<span class="rk none"><span class="spin"></span> 检索中</span>'}
+        ${ee.lv >= 0 ? (!mat.demo && ee.lv === 0 && !e.searchedWeb && !e.skip ? rk(-2) : rk(ee.lv)) : '<span class="rk none"><span class="spin"></span> 检索中</span>'}
         ${manual ? tg('人工补框') : e.edited ? tg('人工修正') : ''}
         ${e.face ? tg('检测到真人面部', 'purple') : ''}
         ${e.font ? tg('识别字体：' + esc(e.font.name), 'line') : ''}
@@ -1054,7 +1074,7 @@ async function research(mat, e) {
       foreground: mat.elements.filter(e => !['整图', '背景图'].includes(e.label)).map(e => e.bbox) });
     const oldByUrl = new Map(previous.map(m => [m.url, m.dismissed]));
     if (!e.boxChanged) result.matches.forEach(m => { if (oldByUrl.get(m.url)) m.dismissed = oldByUrl.get(m.url); });
-    Object.assign(e, { searchNote: '', boxChanged: false, ...result });
+    Object.assign(e, { searchNote: '', skip: '', boxChanged: false, ...result });
     logM(mat, '重新检索完成', `「${e.label}」· ${e.matches.length} 个候选来源`);
   } catch (error) {
     e.searchNote = error.message;
@@ -1130,7 +1150,7 @@ async function exportReport(mat, btn) {
     const els = mat.elements.map(e => ({ e, ...evalEl(e, mat) })).sort((a, b) => b.lv - a.lv || b.e.bbox[2] * b.e.bbox[3] - a.e.bbox[2] * a.e.bbox[3]);
     let pics = null;
     try { pics = rptImages(mat, await loadImg(mat.src), els); } catch { /* 图片无法读取时仅输出文字报告 */ }
-    const shownLv = (e, lv) => lv >= 0 && !mat.demo && lv === 0 && !e.searchedWeb ? -2 : lv;
+    const shownLv = (e, lv) => lv >= 0 && !mat.demo && lv === 0 && !e.searchedWeb && !e.skip ? -2 : lv;
     const flagged = (mat.meta || []).filter(f => f[2] === 'stock' || f[2] === 'author'), other = (mat.meta || []).filter(f => f[2] !== 'stock' && f[2] !== 'author');
     const legal = R.legal && R.status !== '法务审核中' && R.status !== '已替换' ? R.legal : null;
     const report = {

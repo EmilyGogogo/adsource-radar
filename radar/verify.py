@@ -27,7 +27,7 @@ try:
 except ImportError:
     cv2 = np = None
 
-FETCH_LIMIT = threading.BoundedSemaphore(8)
+FETCH_LIMIT = threading.BoundedSemaphore(16)
 MAX_BYTES = 8 * 1024 * 1024
 MAX_PIXELS = 24_000_000
 FORMATS = {"JPEG", "PNG", "WEBP", "GIF"}
@@ -82,7 +82,7 @@ def fetch(url):
     if not public(url):
         raise ValueError("non-public URL")
     with FETCH_LIMIT:
-        with OPENER.open(Request(url, headers={"User-Agent": UA, "Accept": "image/*"}), timeout=5) as response:
+        with OPENER.open(Request(url, headers={"User-Agent": UA, "Accept": "image/*"}), timeout=3) as response:
             data = response.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise ValueError("candidate too large")
@@ -174,18 +174,18 @@ def stock_first(m):
     return 0 if any(h in text for h in STOCK_HINTS) else 1
 
 
-def verify(element, matches, strong=12, similar=2):
+def verify(element, matches, strong=12):
     """Fetch candidates and attach orb / ph / cmpScore / verified. Returns seconds spent (summed over threads).
 
-    Every full / partial match is checked (up to ``strong``), since those decide the risk level; of the
-    "similar image" hits only the first ``similar`` are checked, to catch a same-source image the engine
-    under-labelled without downloading every look-alike.
+    Full / partial matches are checked (up to ``strong``, stock libraries first), since those decide the risk
+    level. "Similar image" hits are not downloaded: on the calibration set none of them was the same image,
+    and fetching them roughly doubled the search time.
     """
     if not available():
         return 0.0
     start = time.monotonic()
     usable = sorted((m for m in matches if m.get("imageUrl")), key=stock_first)
-    picked = [m for m in usable if m["mt"] != "相似图"][:strong] + [m for m in usable if m["mt"] == "相似图"][:similar]
+    picked = [m for m in usable if m["mt"] != "相似图"][:strong]
 
     def one(m):
         try:
@@ -196,7 +196,7 @@ def verify(element, matches, strong=12, similar=2):
         s = score(inliers, distance, located, coverage)
         m.update(orb=inliers, ph=distance, cover=coverage, cmpScore=s, verified=located and s >= VERIFIED)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         list(pool.map(one, picked))
     matches.sort(key=lambda m: -(m["cmpScore"] if "cmpScore" in m else m.get("fallbackScore", 0)))
     return time.monotonic() - start

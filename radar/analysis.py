@@ -31,7 +31,7 @@ LABELS = {"产品主体", "人物", "背景图", "Logo", "水印", "文字", "�
 VISUAL_LABELS = sorted(LABELS - {"背景图", "整图", "待标注"})
 STOCK = re.compile(r"getty\s?images|shutterstock|\biStock\b|\bVCG\b|视觉中国|adobe stock|dreamstime|alamy|123rf", re.I)
 RESAMPLE = Image.Resampling.LANCZOS
-NET_LIMIT = threading.BoundedSemaphore(8)
+NET_LIMIT = threading.BoundedSemaphore(16)
 AUTH_LOCK = threading.Lock()
 MATCH_TYPES = {"fullMatchingImages": ("完全匹配", 90), "partialMatchingImages": ("局部匹配", 80),
                "visuallySimilarImages": ("相似图", 60)}
@@ -470,24 +470,37 @@ def crop_for(image, box, label, foreground):
     return image.crop((max(0, x-pad_x), max(0, y-pad_y), min(image.width, x+w+pad_x), min(image.height, y+h+pad_y))), ""
 
 
-SEARCH_EDGE = 512  # small crops are enlarged to this long edge before reverse search
-TIGHT_LABELS = {"产品主体", "人物", "Logo", "装饰元素", "待标注"}  # also searched without the 7% margin
-
-
-def enlarged(image):
-    edge = max(image.size)
-    if edge >= SEARCH_EDGE:
-        return image
-    factor = SEARCH_EDGE / edge
-    return image.resize((round(image.width*factor), round(image.height*factor)), RESAMPLE)
-
-
 def merge(*groups):
     best = {}
     for m in (m for group in groups for m in group):
         if m["url"] not in best or m["fallbackScore"] > best[m["url"]]["fallbackScore"]:
             best[m["url"]] = m
     return sorted(best.values(), key=lambda m: -m["fallbackScore"])
+
+
+OCR_LABELS = {"文字", "水印"}
+NESTED = .85  # share of a box inside another searched element at which it is not searched again
+
+
+def plan(elements, w, h):
+    """Mark elements whose reverse search would only repeat or add noise (scan only; manual re-search still runs).
+
+    * Text and watermark crops: their evidence is the OCR text; reverse search returns unrelated look-alikes.
+    * Boxes lying almost entirely inside another searched element (e.g. a detected person inside a photo):
+      the enclosing crop is searched and verified already. Boxes covering most of the image do not count
+      as enclosing, so one oversized box cannot swallow the rest.
+    """
+    searched = []
+    for e in sorted(elements, key=lambda e: -e["bbox"][2] * e["bbox"][3]):
+        if e["label"] in OCR_LABELS:
+            e["skip"] = "文字 / 水印元素以画面文字为证据，未做以图搜图；如需检索可点「重新检索」"
+            continue
+        parent = next((p for p in searched if inside(e["bbox"], p["bbox"]) >= NESTED), None)
+        if parent:
+            e["skip"] = f"位于「{parent['label']}」元素框内，已随该元素一并检索；如需单独检索可点「重新检索」"
+            continue
+        if e["bbox"][2] * e["bbox"][3] < .5 * w * h:
+            searched.append(e)
 
 
 def web_url(raw):
@@ -566,9 +579,8 @@ def references(image, folder):
 def inspect_element(image, e, engines, folder, foreground=(), timing=None):
     crop, note = crop_for(image, e["bbox"], e["label"], foreground)
     x, y, w, h = e["bbox"]
-    # The element itself, without the search margin: used for the tight search variant and for verification.
-    tight = image.crop((x, y, x+w, y+h)) if e["label"] in TIGHT_LABELS else crop
-    variants = [enlarged(crop)] + ([enlarged(tight)] if tight is not crop else [])
+    # The element itself, without the search margin, is what candidates are verified against.
+    tight = image.crop((x, y, x+w, y+h)) if e["label"] not in {"背景图", "整图"} else crop
     local_matches, local = references(crop, folder)
     cloud = "google" in engines and enabled()["google"]
     completed = False
@@ -576,21 +588,16 @@ def inspect_element(image, e, engines, folder, foreground=(), timing=None):
     web = []
     # 来源检索插槽：百度目前没有开放的公网以图搜图接口，拿到接口后在此并入 matches（eng 填「百度识图」）。
     if cloud:
-        with ThreadPoolExecutor(max_workers=len(variants)) as pool:
-            futures = [pool.submit(vision_matches, v) for v in variants]
-        for future in futures:
-            try:
-                web.append(future.result())
-                completed = True
-            except Exception:
-                pass
-        if not completed:
+        try:
+            web = vision_matches(crop)
+            completed = True
+        except Exception:
             notes.append("Google Vision 反搜失败，可重新检索。")
     else:
         notes.append("未执行公开网络反搜。")
-    official, official_notes = sources.search(enlarged(tight), engines)
+    official, official_notes = sources.search(crop, engines)
     notes.extend(official_notes)
-    matches = merge(official, *web)
+    matches = merge(official, web)
     seconds = verify.verify(tight, matches)
     if timing is not None:
         timing["cmp"] = timing.get("cmp", 0) + seconds
@@ -605,28 +612,34 @@ def inspect_element(image, e, engines, folder, foreground=(), timing=None):
 def scan(data, image, engines, folder):
     start = time.monotonic()
     meta = metadata(data)
-    els, warnings, used, keywords = split(image, engines)
-    foreground = [e["bbox"] for e in els]
-    els.insert(0, element("整图", [0, 0, *image.size], **({"note": "百度识图内容识别：" + "、".join(keywords)} if keywords else {})))
-    if foreground:
-        els.insert(1, element("背景图", [0, 0, *image.size]))
-    split_end = time.monotonic()
-
     timing, timing_lock = {}, threading.Lock()
+    foreground = []
 
     def search(e):
+        if e.get("skip"):
+            return {**e, "searchedWeb": False, "searchedLocal": False}
         own = {}
         result = inspect_element(image, e, engines, folder, foreground, own)
         with timing_lock:
             timing["cmp"] = timing.get("cmp", 0) + own.get("cmp", 0)
         return {**e, **result}
 
-    with ThreadPoolExecutor(max_workers=4) as exec_pool:
-        els = list(exec_pool.map(search, els))
+    with ThreadPoolExecutor(max_workers=8) as exec_pool:
+        # The whole image needs no element boxes, so it is searched while the image is being split.
+        whole = exec_pool.submit(search, element("整图", [0, 0, *image.size]))
+        els, warnings, used, keywords = split(image, engines)
+        split_end = time.monotonic()
+        foreground.extend(e["bbox"] for e in els)
+        plan(els, *image.size)
+        if foreground:
+            els.insert(0, element("背景图", [0, 0, *image.size]))
+        els = [whole.result()] + list(exec_pool.map(search, els))
+    if keywords:
+        els[0]["note"] = "百度识图内容识别：" + "、".join(keywords)
     searched_web = any(e["searchedWeb"] for e in els)
     if searched_web and "google" not in used:
         used.append("google")
-    if any(not e["searchedWeb"] for e in els):
+    if any(not e["searchedWeb"] and not e.get("skip") for e in els):
         warnings.append("公开网络反搜未覆盖全部元素，预筛结果仅供人工复核。")
     if any(e["searchedLocal"] for e in els) and "local" not in used:
         used.append("local")
