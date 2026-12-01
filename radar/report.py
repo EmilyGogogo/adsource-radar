@@ -1,7 +1,8 @@
 """素材分析报告 PDF 排版。
 
 内容（含权限过滤）由前端按当前身份整理好后传入，这里只负责排版；报告不含操作记录。
-中文使用 reportlab 内置的 CID 字体 STSong-Light，无需随仓库分发字体文件。
+中文字体：优先把本机已安装、可嵌入的黑体（只嵌入用到的字）写进 PDF，各阅读器显示一致；
+都找不到时退回 reportlab 内置的 CID 字体 STSong-Light（不嵌入，由阅读器提供字形）。
 """
 import base64
 import io
@@ -15,11 +16,39 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.pdfbase.ttfonts import TTFont
+
 from reportlab.platypus import (Image as RLImage, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table,
                                 TableStyle)
 
-FONT = "STSong-Light"
-pdfmetrics.registerFont(UnicodeCIDFont(FONT))
+# (常规, 粗体)；.ttc 需指定子字体序号。只列 TrueType 轮廓的字体，reportlab 不支持嵌入 CFF/OTF。
+FONT_CANDIDATES = [
+    (("/System/Library/Fonts/STHeiti Light.ttc", 1), ("/System/Library/Fonts/STHeiti Medium.ttc", 1)),  # macOS 华文黑体（简）
+    (("C:/Windows/Fonts/msyh.ttc", 0), ("C:/Windows/Fonts/msyhbd.ttc", 0)),  # Windows 微软雅黑
+    (("C:/Windows/Fonts/simhei.ttf", 0), None),  # Windows 黑体
+    (("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0), None),  # Linux 文泉驿微米黑
+    (("/Library/Fonts/Arial Unicode.ttf", 0), None),
+]
+
+
+def _register_font():
+    for regular, bold in FONT_CANDIDATES:
+        try:
+            pdfmetrics.registerFont(TTFont("RadarSans", regular[0], subfontIndex=regular[1]))
+        except Exception:
+            continue
+        try:
+            pdfmetrics.registerFont(TTFont("RadarSans-Bold", bold[0], subfontIndex=bold[1]) if bold else
+                                    TTFont("RadarSans-Bold", regular[0], subfontIndex=regular[1]))
+        except Exception:
+            pdfmetrics.registerFont(TTFont("RadarSans-Bold", regular[0], subfontIndex=regular[1]))
+        pdfmetrics.registerFontFamily("RadarSans", normal="RadarSans", bold="RadarSans-Bold", italic="RadarSans", boldItalic="RadarSans-Bold")
+        return "RadarSans"
+    pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+    return "STSong-Light"
+
+
+FONT = _register_font()
 
 LV = {0: "#2EA121", 1: "#FF8800", 2: "#F54A45"}
 GRAY, LINE, SUB, BRAND = "#8F959E", "#DEE0E3", "#646A73", "#3370FF"
@@ -37,7 +66,7 @@ S = {
     "muted": _style("muted", 8, color=GRAY),
     "body": _style("body", 9),
     "small": _style("small", 8),
-    "h2": _style("h2", 12, 18, color=BRAND, spaceBefore=12, spaceAfter=6),
+    "h2": _style("h2", 12, 18, color=BRAND, spaceBefore=12, spaceAfter=6, keepWithNext=1),
     "h3": _style("h3", 10.5, 15),
     "big": _style("big", 18, 24, alignment=TA_CENTER),
     "center": _style("center", 8, color=SUB, alignment=TA_CENTER),
