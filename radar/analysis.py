@@ -11,7 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
@@ -35,6 +35,8 @@ MATCH_TYPES = {"fullMatchingImages": ("完全匹配", 90), "partialMatchingImage
                "visuallySimilarImages": ("相似图", 60)}
 PINNED_LOCAL = {"lumi"}  # The project brief prohibits offshore processing for this client.
 HY4_ENDPOINT = "https://tokenhub.tencentmaas.com/v1/chat/completions"
+BAIDU_HOST = "https://aip.baidubce.com"
+BAIDU_TOKEN = {"value": "", "expires": 0.0}
 SPLIT_PROMPT = (
     "分析这张广告图，找出值得独立裁剪核查的产品主体、人物、Logo、水印、文字或装饰元素。"
     "每项返回 label（类别）、box（[上,左,下,右]，按整图宽高归一化为 0 到 1000 的整数）、note（简短描述）。"
@@ -120,6 +122,7 @@ def enabled():
         "google": bool(vision_api_key() or adc),
         "gemini": bool(adc and os.getenv("GOOGLE_CLOUD_PROJECT") and os.getenv("RADAR_GEMINI_MODEL")),
         "hy4": bool(os.getenv("hy4_API_KEY", "").strip()),
+        "baidu": bool(baidu_keys()),
         "opencv": cv2 is not None,
     }
 
@@ -211,6 +214,48 @@ def hy4(content):
         "stream": False,
     }, auth=False, bearer=key, timeout=45)
     return json.loads(data["choices"][0]["message"]["content"])["elements"]
+
+
+def baidu_keys():
+    key, secret = os.getenv("BAIDU_API_KEY", "").strip(), os.getenv("BAIDU_SECRET_KEY", "").strip()
+    return (key, secret) if key and secret else None
+
+
+def baidu_token():
+    keys = baidu_keys()
+    if not keys:
+        raise ValueError("百度 API Key / Secret Key 未配置")
+    with AUTH_LOCK:
+        if BAIDU_TOKEN["value"] and BAIDU_TOKEN["expires"] > time.time() + 60:
+            return BAIDU_TOKEN["value"]
+        query = urlencode({"grant_type": "client_credentials", "client_id": keys[0], "client_secret": keys[1]})
+        with urlopen(Request(f"{BAIDU_HOST}/oauth/2.0/token?{query}", b"", method="POST"), timeout=10) as response:
+            data = json.loads(response.read(65536))
+        if not data.get("access_token"):
+            raise ValueError("百度鉴权失败")
+        BAIDU_TOKEN.update(value=data["access_token"], expires=time.time() + int(data.get("expires_in", 0)))
+        return BAIDU_TOKEN["value"]
+
+
+def baidu(path, content, **fields):
+    """Call a Baidu AI image-classify endpoint (form-encoded, base64 image)."""
+    url = f"{BAIDU_HOST}{path}?{urlencode({'access_token': baidu_token()})}"
+    body = urlencode({"image": content, **fields}).encode()
+    with NET_LIMIT:
+        with urlopen(Request(url, body, {"Content-Type": "application/x-www-form-urlencoded"}), timeout=18) as response:
+            data = json.loads(response.read(2 * 1024 * 1024))
+    if data.get("error_code"):
+        if data["error_code"] in {110, 111}:
+            BAIDU_TOKEN.update(value="", expires=0)
+        raise ValueError(f"百度识图返回错误 {data['error_code']}")
+    return data.get("result") or []
+
+
+def baidu_recognize(content):
+    """Baidu logo + general object recognition; used to supplement split results, not as source evidence."""
+    logos = baidu("/rest/2.0/image-classify/v2/logo", content)
+    tags = baidu("/rest/2.0/image-classify/v2/advanced_general", content, baike_num="0")
+    return logos, tags
 
 
 def encoded(image):
@@ -325,8 +370,9 @@ def split(image, engines):
     small.thumbnail((1600, 1600), RESAMPLE)
     content = encoded(small)
     discovered, warnings, used = [], [], []
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         g = pool.submit(semantic_split, content, w, h, engines, caps)
+        bd = pool.submit(baidu_recognize, content) if "baidu" in engines and caps["baidu"] else None
         v = pool.submit(vision, content, ("OBJECT_LOCALIZATION", "FACE_DETECTION", "LOGO_DETECTION", "TEXT_DETECTION")) if "google" in engines and caps["google"] else None
         discovered, warnings, used = g.result()
         if v:
@@ -361,12 +407,34 @@ def split(image, engines):
                             discovered.insert(0, element("水印", b, ocr=line, note="OCR 命中图库名称，需人工核对是否为预览水印"))
             except Exception:
                 warnings.append("Google Vision 元素检测未完成。")
-    if not used and cv2 is not None:
+        tags = []
+        if bd:
+            try:
+                logos, tags = bd.result()
+                used.append("baidu")
+                sx, sy = w / small.width, h / small.height
+                for item in logos[:6]:
+                    loc, name = item.get("location") or {}, str(item.get("name", ""))[:40]
+                    if float(item.get("probability", 0)) < .5 or not loc:
+                        continue
+                    b = bounded_box(loc.get("left", 0)*sx, loc.get("top", 0)*sy, (loc.get("left", 0)+loc.get("width", 0))*sx,
+                                    (loc.get("top", 0)+loc.get("height", 0))*sy, w, h)
+                    if not b:
+                        continue
+                    found = next((e for e in discovered if e["label"] == "Logo" and overlap(b, e["bbox"]) > 0.45), None)
+                    if found:
+                        found["note"] = f"百度 Logo 识别：{name}" + (f" · {found['note']}" if found.get("note") else "")
+                    elif not any(overlap(b, e["bbox"]) > 0.70 for e in discovered):
+                        discovered.append(element("Logo", b, note=f"百度 Logo 识别：{name}"))
+            except Exception:
+                warnings.append("百度识图未完成，结果未补充。")
+    if not {"hy4", "gemini", "google"} & set(used) and cv2 is not None:
         discovered.extend(local_faces(image))
         used.append("local")
     if not discovered:
         warnings.append("未获得自动元素框，请在详情中手动补框。")
-    return discovered[:14], warnings, used
+    keywords = [str(t.get("keyword", ""))[:20] for t in tags[:6] if float(t.get("score", 0)) >= .3 and t.get("keyword")]
+    return discovered[:14], warnings, used, keywords
 
 
 def crop_for(image, box, label, foreground):
@@ -463,6 +531,7 @@ def inspect_element(image, e, engines, folder, foreground=()):
     cloud = "google" in engines and enabled()["google"]
     completed = False
     warning = ""
+    # 来源检索插槽：百度目前没有开放的公网以图搜图接口，拿到接口后在此并入 matches（eng 填「百度识图」）。
     if cloud:
         try:
             matches.extend(vision_matches(crop))
@@ -482,9 +551,9 @@ def inspect_element(image, e, engines, folder, foreground=()):
 def scan(data, image, engines, folder):
     start = time.monotonic()
     meta = metadata(data)
-    els, warnings, used = split(image, engines)
+    els, warnings, used, keywords = split(image, engines)
     foreground = [e["bbox"] for e in els]
-    els.insert(0, element("整图", [0, 0, *image.size]))
+    els.insert(0, element("整图", [0, 0, *image.size], **({"note": "百度识图内容识别：" + "、".join(keywords)} if keywords else {})))
     if foreground and cv2 is not None:
         els.insert(1, element("背景图", [0, 0, *image.size]))
     split_end = time.monotonic()

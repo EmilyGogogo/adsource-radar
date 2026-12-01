@@ -85,7 +85,9 @@ class RadarServer(ThreadingHTTPServer):
             raise RequestError("当前演示身份无权处理该业务线的素材", 403)
         local_only = client in PINNED_LOCAL or any(m.get("asset") == asset and m.get("client") in PINNED_LOCAL
                                                    for m in state.get("materials", []))
-        engines = ["local"] if local_only else [e for e in config.get("engines", []) if e in {"google", "gemini", "hy4", "local"}]
+        allowed = {"baidu", "local"} if local_only else {"google", "gemini", "hy4", "baidu", "local"}  # 百度为境内服务
+        engines = sorted({"local"} | {e for e in config.get("engines", []) if e in allowed}) if local_only else \
+            [e for e in config.get("engines", []) if e in allowed]
         return asset, engines
 
 
