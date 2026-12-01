@@ -18,10 +18,10 @@ const LINES = { kj: '跨境电商', game: '游戏设计' };
 const ROLES = { audit: '审核', ops: '运营', design: '设计', legal: '法务', admin: '系统管理员' };
 const BIZ_ROLES = ['audit', 'ops', 'design'];
 const USERS = [
-  { id: 'u1', name: '林宁', role: 'audit', lines: ['kj'], color: '#3370FF', demo: '业务1 · 跨境电商' },
-  { id: 'u2', name: '何琪', role: 'ops', lines: ['game'], color: '#2EA121', demo: '业务2 · 游戏设计' },
-  { id: 'u3', name: '周岚', role: 'legal', lines: Object.keys(LINES), color: '#7B61FF', demo: '法务' },
-  { id: 'u4', name: '王磊', role: 'admin', lines: Object.keys(LINES), color: '#FF8800', demo: '管理员' },
+  { id: 'u1', name: '林宁', role: 'audit', lines: ['kj'], color: '#3370FF' },
+  { id: 'u2', name: '何琪', role: 'ops', lines: ['game'], color: '#2EA121' },
+  { id: 'u3', name: '周岚', role: 'legal', lines: Object.keys(LINES), color: '#7B61FF' },
+  { id: 'u4', name: '王磊', role: 'admin', lines: Object.keys(LINES), color: '#FF8800' },
   { id: 'u5', name: '赵晴', role: 'ops', lines: ['kj'], color: '#00A3A3' },
   { id: 'u6', name: '陈卓', role: 'design', lines: ['kj'], color: '#B34FD6' },
   { id: 'u7', name: '刘洋', role: 'audit', lines: ['game'], color: '#F54A45' },
@@ -50,6 +50,9 @@ const GRANT = {
   legal: new Set(['view', 'viewAll', 'fix', 'legal', 'ledger']),
   admin: new Set(['view', 'viewAll', 'rules', 'config', 'members', 'log']),
 };
+// 路演只切换这三个身份；其他成员仍在「成员与权限」中展示角色分工
+const DEMO_IDS = { u1: '业务', u3: '法务', u4: '管理员' };
+const demoUsers = () => USERS.filter(u => DEMO_IDS[u.id]);
 let me = USERS[0];
 const can = p => GRANT[me.role].has(p);
 const isBiz = (u = me) => BIZ_ROLES.includes(u.role);
@@ -67,7 +70,7 @@ const ENGINES = {
   gemini: { n: 'Gemini 元素拆分', zone: '境外' },
   local: { n: '本地检查 / 参考库', zone: '本地' },
   google: { n: 'Google Vision 反搜', zone: '境外' },
-  baidu: { n: '百度识图', zone: '境内' },
+  baidu: { n: '百度识图 · 识别补充', zone: '境内' },
 };
 const CLIENTS = {
   fizzo: { name: 'Fizzo 饮品（跨境快消）', line: 'kj', domains: ['fizzo-drinks.com'], engines: ['gemini', 'google', 'baidu'], retain: 90, note: '' },
@@ -287,7 +290,7 @@ const sys = (at, act, detail) => ({ at, by: '系统', act, detail });
 function mk(o) {
   const m = { w: 800, h: 800, status: 'done', version: 1, prevId: null, audit: [], demo: true, ...o, src: svgURL(o.svg) };
   delete m.svg;
-  m.engines = [...CLIENTS[m.client].engines];
+  m.engines = CLIENTS[m.client].engines.filter(k => k !== 'baidu');
   m.audit.push(sys(m.scanAt, '完成筛查', `规则 v${m.ruleVer} · ${m.engines.map(k => ENGINES[k].n).join(' / ')} · 耗时 ${m.time.total}s`));
   m.audit.push(sys(m.scanAt - 9e5, '上传素材', `${m.uploader} 上传 · ${MATERIAL_LABELS.purpose}：${purposeText(m.purpose)} · 处理人 ${m.review.assignee}`));
   return m;
@@ -300,7 +303,7 @@ const materials = [
     elements: [
       E('背景图', [0, 0, 800, 800], [
         mt('https://www.gettyimages.com/detail/photo/tropical-beach-with-palm-tree-royalty-free-image/1287654321', '完全匹配', .96, 4, 168),
-        mt('https://www.vcg.com/creative/1031287654', '完全匹配', .95, 6, 151, '百度识图'),
+        mt('https://www.vcg.com/creative/1031287654', '完全匹配', .95, 6, 151),
         mt('https://www.pinterest.com/pin/771234567890123456/', '局部匹配', .90, 12, 88)], { note: '已去除前景元素并补全（inpaint）后检索' }),
       E('水印', [200, 455, 400, 135], [], { ocr: 'gettyimages' }),
       E('人物', [125, 280, 180, 482], [mt('https://www.instagram.com/p/C8xYz12AbCd/', '相似图', .93, 9, 120)], { face: true }),
@@ -332,7 +335,7 @@ const materials = [
     svg: adSonique(), time: { total: 7.9, split: 1.9, search: 4.7, cmp: 1.3 }, ruleVer: 3, scanAt: hoursAgo(25), review: { status: '法务审核中', assignee: '林宁' },
     elements: [
       E('背景图', [0, 0, 800, 800], [
-        mt('https://www.vcg.com/creative/1028765432', '完全匹配', .95, 4, 160, '百度识图'),
+        mt('https://www.vcg.com/creative/1028765432', '完全匹配', .95, 4, 160),
         mt('https://500px.com/photo/1045678901/alpine-lake-at-dawn', '局部匹配', .91, 8, 120)], { note: '已去除前景元素并补全（inpaint）后检索' }),
       E('产品主体', [245, 322, 310, 275], [mt('https://www.sonique-audio.com/products/h7-pro', '完全匹配', .96, 4, 160)]),
       E('Logo', [42, 712, 240, 50], [mt('https://www.sonique-audio.com/', '完全匹配', .97, 2, 90)]),
@@ -345,10 +348,10 @@ const materials = [
     svg: adLumi(), time: { total: 8.8, split: 2.2, search: 5.1, cmp: 1.5 }, ruleVer: 3, scanAt: hoursAgo(30), review: { status: '待提交法务', assignee: '林宁' },
     elements: [
       E('人物', [120, 165, 365, 635], [
-        mt('https://www.xiaohongshu.com/explore/65f1a2b3c4d5e6f7a8b9c0d1', '局部匹配', .92, 8, 115, '百度识图'),
-        mt('https://fashion.sina.com.cn/b/2025-06-12/doc-inaxyzab1234567.shtml', '相似图', .86, 18, 40, '百度识图')], { face: true }),
-      E('产品主体', [545, 472, 180, 175], [mt('https://lumi-beauty.com/shop/glow-cream', '完全匹配', .97, 3, 150, '百度识图')]),
-      E('Logo', [500, 45, 250, 60], [mt('https://lumi-beauty.com/', '完全匹配', .98, 2, 80, '百度识图')]),
+        mt('https://www.xiaohongshu.com/explore/65f1a2b3c4d5e6f7a8b9c0d1', '局部匹配', .92, 8, 115, '百度识图（示例 · 来源检索待接入）'),
+        mt('https://fashion.sina.com.cn/b/2025-06-12/doc-inaxyzab1234567.shtml', '相似图', .86, 18, 40, '百度识图（示例 · 来源检索待接入）')], { face: true }),
+      E('产品主体', [545, 472, 180, 175], [mt('https://lumi-beauty.com/shop/glow-cream', '完全匹配', .97, 3, 150, '百度识图（示例 · 来源检索待接入）')]),
+      E('Logo', [500, 45, 250, 60], [mt('https://lumi-beauty.com/', '完全匹配', .98, 2, 80, '百度识图（示例 · 来源检索待接入）')]),
       E('文字', [505, 262, 262, 52], [], { font: { name: '方正兰亭粗黑', vendor: '方正字库' } }),
       E('装饰元素', [75, 75, 150, 150], []),
       E('背景图', [0, 0, 800, 800], [], { skip: '纯色 / 渐变背景，自动跳过检索（节省调用成本）' }),
@@ -447,7 +450,7 @@ function renderNav() {
   const open = me.role === 'admin' ? 0 : todoCount();
   $('#nav').innerHTML = items.map(n => n[0] === '-' ? (hasSet ? `<span class="div"></span><span class="grp">${n[1]}</span>` : '') :
     `<a href="#${n[0]}" data-act="nav" data-view="${n[0]}" class="${state.view === n[0] || (state.view === 'detail' && n[0] === 'list') ? 'act' : ''}">${n[1]}${n[0] === 'list' && open ? `<span class="n" title="${filterLabel(defaultFilter())}">${open}</span>` : ''}</a>`).join('');
-  $('#who').innerHTML = `<span class="muted">演示身份</span><select data-act="who">${USERS.map(u => `<option value="${u.id}" ${u === me ? 'selected' : ''}>${u.demo || u.lines.map(l => LINES[l]).join(' / ')}（${u.name} · ${ROLES[u.role]}）</option>`).join('')}</select><span class="av" style="background:${me.color}">${me.name[0]}</span>`;
+  $('#who').innerHTML = `<span class="muted">演示身份</span><select data-act="who">${demoUsers().map(u => `<option value="${u.id}" ${u === me ? 'selected' : ''}>${DEMO_IDS[u.id]}（${u.name} · ${ROLES[u.role]}）</option>`).join('')}</select><span class="av" style="background:${me.color}">${me.name[0]}</span>`;
   $('#runtime').textContent = runtime.google ? '本地工作台 · 可用云检索' : '本地工作台 · 云检索未配置';
   const bar = $('#discbar'); bar.hidden = false; bar.innerHTML = `<b>⚠️ ${DISCLAIMER}</b><span>风险等级由算法基于公开网络检索与图像比对生成，可能存在漏检或误报。</span>`;
 }
@@ -880,10 +883,10 @@ function renderSources() {
   ${Object.entries(CLIENTS).map(([k, c]) => `<tr><td><b>${esc(c.name)}</b></td><td>${LINES[c.line]}</td>
     <td><div class="dict" style="margin:0 0 6px">${c.domains.map(d => `<span class="chip">${esc(d)}<span class="x" data-act="wl-del" data-c="${k}" data-d="${esc(d)}">×</span></span>`).join('')}</div>
       <div style="display:flex;gap:6px"><input type="text" id="wl-${k}" placeholder="brand.com" style="min-width:0;width:140px"><button class="sm" data-act="wl-add" data-c="${k}">添加</button></div></td>
-    <td>${Object.entries(ENGINES).map(([ek, en]) => `<label style="display:flex;gap:6px;align-items:center;font-size:12px"><input type="checkbox" data-act="eng" data-c="${k}" data-e="${ek}" ${(ek === 'baidu' || ek === 'local' || k === 'lumi') ? 'disabled' : ''} ${(ek === 'local' || (ek !== 'baidu' && k !== 'lumi' && c.engines.includes(ek))) ? 'checked' : ''}>${en.n}${ek === 'baidu' ? '（未接入）' : ek !== 'local' && !runtime[ek] ? '（未配置）' : ''} ${tg(en.zone, en.zone === '本地' ? 'green' : 'orange')}</label>`).join('')}</td>
+    <td>${Object.entries(ENGINES).map(([ek, en]) => `<label style="display:flex;gap:6px;align-items:center;font-size:12px"><input type="checkbox" data-act="eng" data-c="${k}" data-e="${ek}" ${(ek === 'local' || (k === 'lumi' && ek !== 'baidu')) ? 'disabled' : ''} ${(ek === 'local' || ((k !== 'lumi' || ek === 'baidu') && c.engines.includes(ek))) ? 'checked' : ''}>${en.n}${ek !== 'local' && !runtime[ek] ? '（未配置）' : ''} ${tg(en.zone, en.zone === '本地' ? 'green' : 'orange')}</label>`).join('')}</td>
     <td><select data-act="retain" data-c="${k}">${[30, 90, 180, 365].map(d => `<option value="${d}" ${c.retain === d ? 'selected' : ''}>${d} 天</option>`).join('')}</select></td>
     <td class="muted">${esc(c.note || '—')}</td></tr>`).join('')}</tbody></table></div>
-  <div class="note" style="margin-top:10px">云服务需为该客户开启并在本机配置凭据。启用混元时优先由混元拆分，Gemini 可作后备；公网反搜由 Google Vision 提供。素材保留期用于登记，清理由工作区维护者执行。</div></div>`;
+  <div class="note" style="margin-top:10px">云服务需为该客户开启并在本机配置凭据。启用混元时优先由混元拆分，Gemini 可作后备；公网反搜由 Google Vision 提供。百度识图（境内）配置 BAIDU_API_KEY / BAIDU_SECRET_KEY 后补充 Logo 与内容识别，境内限定的客户也可使用。素材保留期用于登记，清理由工作区维护者执行。</div></div>`;
 }
 
 /* ================= 设置：成员与权限 ================= */
@@ -1322,7 +1325,13 @@ async function bootstrap() {
       }
     }
     initializeHy4Policy();
-    me = USERS.find(u => u.id === sessionStorage.getItem('radar-user')) || USERS[0];
+    // 旧工作区里的示例素材曾把百度识图标成已执行的来源检索，按当前实际能力更正
+    for (const m of materials.filter(x => x.demo)) {
+      m.engines = (m.engines || []).filter(k => k !== 'baidu');
+      for (const e of m.elements) for (const x of e.matches) if (x.eng === '百度识图') x.eng = m.client === 'lumi' ? '百度识图（示例 · 来源检索待接入）' : 'Google Vision 反搜';
+      for (const a of m.audit) if (a.by === '系统' && a.act === '完成筛查') a.detail = a.detail.replace(/ \/ 百度识图(?= · )/, '');
+    }
+    me = demoUsers().find(u => u.id === sessionStorage.getItem('radar-user')) || demoUsers()[0] || USERS[0];
     state.filter = defaultFilter();
     state.view = homeView();
     readRoute();
@@ -1498,7 +1507,7 @@ document.addEventListener('change', ev => {
   else if (a === 'lexp') { const o = LEDGER_CFG.expiryDays; LEDGER_CFG.expiryDays = Math.max(7, Math.min(180, +t.value || 60)); logC('授权台账', '修改到期提醒', `${o} → ${LEDGER_CFG.expiryDays} 天`); render(); }
   else if (a === 'eng') {
     const c = CLIENTS[t.dataset.c], e = t.dataset.e, next = t.checked ? [...c.engines, e] : c.engines.filter(x => x !== e);
-    if (!can('config') || e === 'baidu' || e === 'local' || t.dataset.c === 'lumi') return render();
+    if (!can('config') || e === 'local' || (t.dataset.c === 'lumi' && e !== 'baidu')) return render();
     c.engines = next; logC('客户配置', '修改数据合规', `${c.name}：${t.checked ? '启用' : '停用'} ${ENGINES[e].n}（${ENGINES[e].zone}）`); render();
   }
   else if (a === 'retain') { const c = CLIENTS[t.dataset.c]; logC('客户配置', '修改保留期', `${c.name}：${c.retain} → ${t.value} 天`); c.retain = +t.value; render(); }
