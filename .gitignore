@@ -7,7 +7,6 @@
 !/web/
 !/requirements.txt
 !/requirements-cloud.txt
-!/requirements-vision-local.txt
 __pycache__/
 *.pyc
 .DS_Store

@@ -15,7 +15,9 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
-from PIL import Image, ImageOps, IptcImagePlugin
+from PIL import Image, ImageFilter, ImageOps, IptcImagePlugin
+
+from radar import sources, verify
 
 try:
     import cv2
@@ -124,6 +126,7 @@ def enabled():
         "hy4": bool(os.getenv("hy4_API_KEY", "").strip()),
         "baidu": bool(baidu_keys()),
         "opencv": cv2 is not None,
+        **sources.configured(),
     }
 
 
@@ -437,19 +440,54 @@ def split(image, engines):
     return discovered[:14], warnings, used, keywords
 
 
+def background(image, foreground):
+    """The image with foreground boxes filled in, so the background can be searched on its own."""
+    canvas = image.copy()
+    canvas.thumbnail((960, 960), RESAMPLE)
+    sx, sy = canvas.width / image.width, canvas.height / image.height
+    mask = Image.new("L", canvas.size, 0)
+    for a, b, c, d in foreground:
+        mask.paste(255, (int(a*sx), int(b*sy), math.ceil((a+c)*sx), math.ceil((b+d)*sy)))
+    covered = sum(1 for v in mask.getdata() if v) / (canvas.width * canvas.height)
+    if not 0 < covered < .8:
+        return None, ""
+    if cv2 is not None:
+        filled = cv2.inpaint(np.asarray(canvas), np.asarray(mask), 3, cv2.INPAINT_TELEA)
+        return Image.fromarray(filled), "去除前景后检索的补全背景"
+    # Without OpenCV: fill the foreground with a heavily blurred copy of the image (coarser, but still searchable).
+    blurred = canvas.filter(ImageFilter.GaussianBlur(max(canvas.size) / 25))
+    canvas.paste(blurred, (0, 0), mask)
+    return canvas, "去除前景（模糊填充）后检索的背景"
+
+
 def crop_for(image, box, label, foreground):
     x, y, w, h = box
-    if label == "背景图" and cv2 is not None and foreground:
-        canvas = image.copy()
-        canvas.thumbnail((960, 960), RESAMPLE)
-        mask = np.zeros((canvas.height, canvas.width), np.uint8)
-        sx, sy = canvas.width / image.width, canvas.height / image.height
-        for a, b, c, d in foreground:
-            mask[int(b*sy):math.ceil((b+d)*sy), int(a*sx):math.ceil((a+c)*sx)] = 255
-        if 0 < np.count_nonzero(mask) < mask.size * .8:
-            return Image.fromarray(cv2.inpaint(np.asarray(canvas), mask, 3, cv2.INPAINT_TELEA)), "去除前景后检索的补全背景"
+    if label == "背景图" and foreground:
+        filled, note = background(image, foreground)
+        if filled is not None:
+            return filled, note
     pad_x, pad_y = (round(w*.07), round(h*.07)) if label not in {"背景图", "整图"} else (0, 0)
     return image.crop((max(0, x-pad_x), max(0, y-pad_y), min(image.width, x+w+pad_x), min(image.height, y+h+pad_y))), ""
+
+
+SEARCH_EDGE = 512  # small crops are enlarged to this long edge before reverse search
+TIGHT_LABELS = {"产品主体", "人物", "Logo", "装饰元素", "待标注"}  # also searched without the 7% margin
+
+
+def enlarged(image):
+    edge = max(image.size)
+    if edge >= SEARCH_EDGE:
+        return image
+    factor = SEARCH_EDGE / edge
+    return image.resize((round(image.width*factor), round(image.height*factor)), RESAMPLE)
+
+
+def merge(*groups):
+    best = {}
+    for m in (m for group in groups for m in group):
+        if m["url"] not in best or m["fallbackScore"] > best[m["url"]]["fallbackScore"]:
+            best[m["url"]] = m
+    return sorted(best.values(), key=lambda m: -m["fallbackScore"])
 
 
 def web_url(raw):
@@ -525,26 +563,42 @@ def references(image, folder):
     return sorted(candidates, key=lambda m: -m["localScore"])[:4], bool(paths)
 
 
-def inspect_element(image, e, engines, folder, foreground=()):
+def inspect_element(image, e, engines, folder, foreground=(), timing=None):
     crop, note = crop_for(image, e["bbox"], e["label"], foreground)
-    matches, local = references(crop, folder)
+    x, y, w, h = e["bbox"]
+    # The element itself, without the search margin: used for the tight search variant and for verification.
+    tight = image.crop((x, y, x+w, y+h)) if e["label"] in TIGHT_LABELS else crop
+    variants = [enlarged(crop)] + ([enlarged(tight)] if tight is not crop else [])
+    local_matches, local = references(crop, folder)
     cloud = "google" in engines and enabled()["google"]
     completed = False
-    warning = ""
+    notes = []
+    web = []
     # 来源检索插槽：百度目前没有开放的公网以图搜图接口，拿到接口后在此并入 matches（eng 填「百度识图」）。
     if cloud:
-        try:
-            matches.extend(vision_matches(crop))
-            completed = True
-        except Exception:
-            warning = "Google Vision 反搜失败，可重新检索。"
-    if not cloud:
-        warning = "未执行公开网络反搜。"
-    result = {"matches": matches, "searchedWeb": completed, "searchedLocal": local}
+        with ThreadPoolExecutor(max_workers=len(variants)) as pool:
+            futures = [pool.submit(vision_matches, v) for v in variants]
+        for future in futures:
+            try:
+                web.append(future.result())
+                completed = True
+            except Exception:
+                pass
+        if not completed:
+            notes.append("Google Vision 反搜失败，可重新检索。")
+    else:
+        notes.append("未执行公开网络反搜。")
+    official, official_notes = sources.search(enlarged(tight), engines)
+    notes.extend(official_notes)
+    matches = merge(official, *web)
+    seconds = verify.verify(tight, matches)
+    if timing is not None:
+        timing["cmp"] = timing.get("cmp", 0) + seconds
+    result = {"matches": local_matches + matches, "searchedWeb": completed, "searchedLocal": local}
     if note:
         result["note"] = note
-    if warning:
-        result["searchNote"] = warning
+    if notes:
+        result["searchNote"] = " ".join(notes)
     return result
 
 
@@ -554,12 +608,18 @@ def scan(data, image, engines, folder):
     els, warnings, used, keywords = split(image, engines)
     foreground = [e["bbox"] for e in els]
     els.insert(0, element("整图", [0, 0, *image.size], **({"note": "百度识图内容识别：" + "、".join(keywords)} if keywords else {})))
-    if foreground and cv2 is not None:
+    if foreground:
         els.insert(1, element("背景图", [0, 0, *image.size]))
     split_end = time.monotonic()
 
+    timing, timing_lock = {}, threading.Lock()
+
     def search(e):
-        return {**e, **inspect_element(image, e, engines, folder, foreground)}
+        own = {}
+        result = inspect_element(image, e, engines, folder, foreground, own)
+        with timing_lock:
+            timing["cmp"] = timing.get("cmp", 0) + own.get("cmp", 0)
+        return {**e, **result}
 
     with ThreadPoolExecutor(max_workers=4) as exec_pool:
         els = list(exec_pool.map(search, els))
@@ -572,4 +632,4 @@ def scan(data, image, engines, folder):
         used.append("local")
     end = time.monotonic()
     return {"meta": meta, "elements": els, "warnings": warnings, "engines": used,
-            "time": {"split": round(split_end-start, 2), "search": round(end-split_end, 2), "cmp": None, "total": round(end-start, 2)}}
+            "time": {"split": round(split_end-start, 2), "search": round(end-split_end, 2), "cmp": round(timing.get("cmp", 0), 2), "total": round(end-start, 2)}}

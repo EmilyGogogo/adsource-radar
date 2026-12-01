@@ -72,7 +72,10 @@ const ENGINES = {
   local: { n: '本地检查 / 参考库', zone: '本地' },
   google: { n: 'Google Vision 反搜', zone: '境外' },
   baidu: { n: '百度识图 · 识别补充', zone: '境内' },
+  vcg: { n: '视觉中国官方检索（预留）', zone: '境内' },
+  getty: { n: 'Getty Images 官方检索（预留）', zone: '境外' },
 };
+const DOMESTIC_ENGINES = ['baidu', 'vcg'];  // 限定境内处理的使用方可启用
 const CLIENTS = {
   fizzo: { name: 'Fizzo 饮品（跨境快消）', line: 'kj', domains: ['fizzo-drinks.com'], engines: ['gemini', 'google', 'baidu'], retain: 90, note: '' },
   arcana: { name: 'Arcana（出海手游）', line: 'game', domains: ['playarcana.com'], engines: ['gemini', 'google', 'baidu'], retain: 90, note: '' },
@@ -169,9 +172,11 @@ const RULE_FIELDS = [
 ];
 
 /* ================= 相似度 ================= */
-// 综合相似度 = 0.5·CLIP 语义 + 0.3·pHash 结构 + 0.2·ORB 局部特征（仅作排序与阈值，界面上默认折叠）
+// 实际素材：cmpScore 为服务端 ORB + pHash 比对分（radar/verify.py）；候选图未能下载时退回按匹配类型给出的参考分。
+// 示例素材：综合相似度 = 0.5·CLIP 语义 + 0.3·pHash 结构 + 0.2·ORB 局部特征。
 const phSim = m => 1 - m.ph / 64, orbN = m => Math.min(m.orb / 150, 1);
-const score = m => m.localScore ?? m.fallbackScore ?? Math.round(100 * (0.5 * m.clip + 0.3 * phSim(m) + 0.2 * orbN(m)));
+const score = m => m.localScore ?? m.cmpScore ?? m.fallbackScore ?? Math.round(100 * (0.5 * m.clip + 0.3 * phSim(m) + 0.2 * orbN(m)));
+const scoreName = m => m.cmpScore != null ? '比对分' : m.fallbackScore != null ? '检索参考分' : m.localScore != null ? 'pHash 结构分' : '相似度';
 const SAME = { 完全匹配: '为同一张图片', 局部匹配: '为同一张图片的局部（经裁剪 / 缩放）', 相似图: '高度相似（可能经调色或轻微修改）' };
 
 /* ================= 判定 ================= */
@@ -206,8 +211,8 @@ function evalEl(e, mat, r = ruleOf(mat.ruleVer)) {
       items.push({ lv: 1, kind: 'copyright', remedy: 'verify', m, text: `与本地参考「${m.reference}」的图像结构接近（pHash 距离 ${m.ph}），请核对来源及授权`, csvText: `与本地参考图「${m.reference}」相似，请核对来源和授权` });
       continue;
     }
-    if (!mat.demo && m.mt === '相似图') { notes.push(`${c.name} 仅为视觉相似线索（${s}）`); continue; }
-    const relation = mat.demo ? SAME[m.mt] : `被检索引擎标注为${m.mt}`;
+    if (!mat.demo && m.mt === '相似图' && !m.verified) { notes.push(`${c.name} 仅为视觉相似线索（${s}）`); continue; }
+    const relation = mat.demo ? SAME[m.mt] : m.verified ? '经本机比对确认为同一图片' : `被检索引擎标注为${m.mt}`;
     if (c.type === 'stock') {
       const l = imgLic(mat, c.host, m.url);
       if (l) {
@@ -222,13 +227,13 @@ function evalEl(e, mat, r = ruleOf(mat.ruleVer)) {
     if (c.type === 'stock') { lv = s >= r.H ? 2 : s >= r.M ? 1 : 0; remedy = 'buy'; tail = '，未找到对应授权'; }
     else if (c.type === 'creator') { lv = s >= r.H ? (r.creatorHigh ? 2 : 1) : 0; remedy = 'replace'; tail = '，属个人作品，通常没有公开授权渠道'; }
     else lv = s >= r.H ? 1 : 0;
-    if (lv) items.push({ lv, kind: 'copyright', remedy, m, text: `与${TYPE_N[c.type]}「${c.name}」上的图片${relation}（匹配分 ${s}）${tail}`, csvText: `疑似与「${c.name}」上的图片${m.mt === '局部匹配' ? '局部相同' : m.mt === '完全匹配' ? '相同' : '相似'}${tail}` });
+    if (lv) items.push({ lv, kind: 'copyright', remedy, m, text: `与${TYPE_N[c.type]}「${c.name}」上的图片${relation}（${scoreName(m)} ${s}）${tail}`, csvText: `疑似与「${c.name}」上的图片${m.mt === '局部匹配' ? '局部相同' : m.mt === '完全匹配' ? '相同' : '相似'}${tail}` });
     else if (s >= r.M) notes.push(`${c.name} 相似度 ${s}，未达该来源类型的风险阈值，仅作提示`);
     if (e.label === 'Logo' && s >= r.H) items.push({ lv: 2, kind: 'trademark', remedy: 'replace', m, text: `Logo 与 ${c.host} 上的标识一致，疑似使用他人商标` });
   }
   (e.flags || []).forEach(f => { if (!e.matches.some(m => m.dismissed && m.url.includes(f.host))) items.push({ lv: 2, kind: 'ip', remedy: 'replace', text: f.text }); });
   if (e.face && r.portrait) {
-    const ext = e.matches.filter(m => !m.dismissed && classify(m.url, mat).type !== 'client' && !m.reference && (mat.demo || m.mt === '完全匹配' || m.mt === '局部匹配') && score(m) >= r.M);
+    const ext = e.matches.filter(m => !m.dismissed && classify(m.url, mat).type !== 'client' && !m.reference && (mat.demo || m.verified || m.mt === '完全匹配' || m.mt === '局部匹配') && score(m) >= r.M);
     if (ext.length) items.push({ lv: 2, kind: 'portrait', remedy: 'replace', text: `画面中为真人面部，且同一人像出现在「${classify(ext[0].url, mat).name}」，需核对是否为同一人及是否有肖像授权` });
     else items.push({ lv: 1, kind: 'portrait', remedy: 'verify', text: '画面中为真人面部，需核对模特肖像授权（Model Release）' });
   }
@@ -763,13 +768,13 @@ function matchHTML(mat, e, m) {
     ${mat.demo ? cropDiv(mat, candRegion(mat, e, m), 96, candFilter(m)) : m.reference ? `<img class="match-preview" src="${esc(m.url)}" alt="本地参考图">` : '<div class="match-preview muted">外部来源</div>'}
     <div class="mi">
       <div class="src">${tg(TYPE_N[c.type], TYPE_C[c.type])}<b>${esc(c.name)}</b>${tg(m.mt)}${lic ? tg((ok ? '✓ 已匹配有效授权' : '⚠ 授权范围不符') + (can('ledger') ? ' ' + esc(lic.no) : '') + `（至 ${lic.end}）`, ok ? 'green' : 'orange') : ''}${m.dismissed ? tg('已排除：非同一作品', 'gray') : ''}</div>
-      <div class="plain">${c.type === 'client' ? '来自使用方自有页面' : mat.demo ? '素材中的该元素与此来源' + SAME[m.mt] : m.reference ? '与本地参考的图像结构接近' : '检索引擎返回的匹配候选，需人工核对'}${assetOf(m.url) && c.type === 'stock' ? `，图片 ID <b>${assetOf(m.url)}</b>` : ''}</div>
+      <div class="plain">${c.type === 'client' ? '来自使用方自有页面' : mat.demo ? '素材中的该元素与此来源' + SAME[m.mt] : m.reference ? '与本地参考的图像结构接近' : m.verified ? '本机比对确认与该候选为同一图片，需人工核对授权' : m.cmpScore != null ? '检索引擎返回的候选，本机比对未确认为同一图片' : '检索引擎返回的匹配候选，需人工核对'}${assetOf(m.url) && c.type === 'stock' ? `，图片 ID <b>${assetOf(m.url)}</b>` : ''}</div>
       <a class="url" href="${esc(m.url)}" target="_blank" rel="noopener" title="${esc(m.url)}">🔗 ${esc(m.url)}</a>
       ${!mat.demo && m.imageUrl && m.imageUrl !== m.url ? `<a class="url" href="${esc(m.imageUrl)}" target="_blank" rel="noopener">查看候选原图</a>` : ''}
       <div class="snap">${mat.demo ? '示例快照' : esc(m.eng)} · ${fmtT(m.evidenceAt || snapAt)} · <button class="sm" data-act="snap" data-eid="${e.id}" data-i="${i}">${mat.demo ? '查看示例' : '查看检索记录'}</button></div>
       ${c.type !== 'client' && !ok ? `<div class="mrow">${m.dismissed ? `<span>${esc(m.dismissed.by)} 于 ${fmtT(m.dismissed.at)} 排除${m.dismissed.reason ? '：' + esc(m.dismissed.reason) : ''}</span>${editor() ? `<button class="sm" data-act="undismiss" data-eid="${e.id}" data-i="${i}">撤销排除</button>` : ''}` : editor() ? `<button class="sm" data-act="dismiss" data-eid="${e.id}" data-i="${i}">✕ 非同一作品（排除此来源）</button>` : ''}</div>` : ''}
     </div>
-    <div class="score"><div class="n" style="color:${col}">${s}</div><div class="l">${m.fallbackScore != null ? '检索参考分' : m.localScore != null ? 'pHash 结构分' : '相似度'}</div></div>
+    <div class="score"><div class="n" style="color:${col}">${s}</div><div class="l">${scoreName(m)}</div></div>
   </div>`;
 }
 
@@ -915,7 +920,7 @@ function renderSources() {
   ${Object.entries(CLIENTS).map(([k, c]) => `<tr><td><b>${esc(c.name)}</b></td><td>${LINES[c.line]}</td>
     <td><div class="dict" style="margin:0 0 6px">${c.domains.map(d => `<span class="chip">${esc(d)}<span class="x" data-act="wl-del" data-c="${k}" data-d="${esc(d)}">×</span></span>`).join('')}</div>
       <div style="display:flex;gap:6px"><input type="text" id="wl-${k}" placeholder="brand.com" style="min-width:0;width:140px"><button class="sm" data-act="wl-add" data-c="${k}">添加</button></div></td>
-    <td>${Object.entries(ENGINES).map(([ek, en]) => `<label style="display:flex;gap:6px;align-items:center;font-size:12px"><input type="checkbox" data-act="eng" data-c="${k}" data-e="${ek}" ${(ek === 'local' || (k === 'lumi' && ek !== 'baidu')) ? 'disabled' : ''} ${(ek === 'local' || ((k !== 'lumi' || ek === 'baidu') && c.engines.includes(ek))) ? 'checked' : ''}>${en.n}${ek !== 'local' && !runtime[ek] ? '（未配置）' : ''} ${tg(en.zone, en.zone === '本地' ? 'green' : 'orange')}</label>`).join('')}</td>
+    <td>${Object.entries(ENGINES).map(([ek, en]) => `<label style="display:flex;gap:6px;align-items:center;font-size:12px"><input type="checkbox" data-act="eng" data-c="${k}" data-e="${ek}" ${(ek === 'local' || (k === 'lumi' && !DOMESTIC_ENGINES.includes(ek))) ? 'disabled' : ''} ${(ek === 'local' || ((k !== 'lumi' || DOMESTIC_ENGINES.includes(ek)) && c.engines.includes(ek))) ? 'checked' : ''}>${en.n}${ek !== 'local' && !runtime[ek] ? '（未配置）' : ''} ${tg(en.zone, en.zone === '本地' ? 'green' : 'orange')}</label>`).join('')}</td>
     <td><select data-act="retain" data-c="${k}">${[30, 90, 180, 365].map(d => `<option value="${d}" ${c.retain === d ? 'selected' : ''}>${d} 天</option>`).join('')}</select></td>
     <td class="muted">${esc(c.note || '—')}</td></tr>`).join('')}</tbody></table></div>
   <div class="note" style="margin-top:10px">云服务需为该客户开启并在本机配置凭据。启用混元时优先由混元拆分，Gemini 可作后备；公网反搜由 Google Vision 提供。百度识图（境内）配置 BAIDU_API_KEY / BAIDU_SECRET_KEY 后补充 Logo 与内容识别，境内限定的客户也可使用。素材保留期用于登记，清理由工作区维护者执行。</div></div>`;
@@ -961,7 +966,7 @@ function showSnap(mat, e, m) {
   if (!mat.demo) {
     openModal(`<h3>检索记录</h3><table class="kv">
       <tr><td>采集时间</td><td>${fmtT(at)}</td></tr><tr><td>检索引擎</td><td>${esc(m.eng)}</td></tr>
-      <tr><td>匹配类型</td><td>${esc(m.mt)}</td></tr><tr><td>评分</td><td>${score(m)} · ${m.reference ? 'pHash 汉明距离 ' + m.ph : '按引擎匹配类型给出的参考分'}</td></tr>
+      <tr><td>匹配类型</td><td>${esc(m.mt)}</td></tr><tr><td>评分</td><td>${score(m)} · ${m.reference ? 'pHash 汉明距离 ' + m.ph : m.cmpScore != null ? `本机 ORB + pHash 比对（ORB 内点 ${m.orb} · 对齐区域 pHash 距离 ${m.ph}）` : '按引擎匹配类型给出的参考分' + (m.cmpError ? '（' + esc(m.cmpError) + '）' : '')}</td></tr>
       <tr><td>来源</td><td style="overflow-wrap:anywhere"><a href="${esc(m.url)}" target="_blank" rel="noopener">${esc(m.url)}</a></td></tr>
       </table><div class="foot"><button class="primary" data-act="close">关闭</button></div>`);
     return;
