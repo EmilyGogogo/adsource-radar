@@ -619,6 +619,7 @@ function renderDetail() {
     <div><h2>${esc(mat.file)} ${mat.version > 1 ? tg('v' + mat.version, 'blue') : ''} ${mat.demo ? tg('示例', 'orange') : ''}</h2>
       <div class="meta">${esc(lineN(mat))} · ${MATERIAL_LABELS.party}：${esc(cName(mat.client))} · ${esc(mat.channel)} · ${esc(mat.region)} · 计划 ${mat.launch} 上线 · ${MATERIAL_LABELS.purpose}：${esc(purposeText(mat.purpose))} · 上传人 ${esc(mat.uploader)}</div></div>
     <div class="sp"></div>
+    <button data-act="report" title="下载本素材的风险分析报告（PDF，不含操作记录）">⤓ 导出分析报告</button>
     <span class="muted">${idx + 1} / ${ids.length}（按当前筛选）</span>
     <button data-act="nav-mat" data-d="-1" ${idx <= 0 ? 'disabled' : ''}>‹ 上一条</button>
     <button data-act="nav-mat" data-d="1" ${idx >= ids.length - 1 ? 'disabled' : ''}>下一条 ›</button>
@@ -1060,6 +1061,95 @@ function exportCSV() {
   toast(`已导出 ${ms.length} 条素材`);
 }
 
+/* ================= 素材分析报告 ================= */
+// 单素材的风险分析报告（PDF）：前端按当前身份的可见范围整理内容，本地服务排版成 PDF。不含操作记录。
+const RPT_LV = ['#2EA121', '#FF8800', '#F54A45'];
+const loadImg = src => new Promise((ok, no) => { const img = new Image(); img.onload = () => ok(img); img.onerror = no; img.src = src; });
+function rptImages(mat, img, els) {
+  const crop = (bbox, size) => {
+    const [x, y, w, h] = bbox, s = size / Math.max(w, h), cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.round(w * s)); cv.height = Math.max(1, Math.round(h * s));
+    const sx = img.naturalWidth / mat.w, sy = img.naturalHeight / mat.h;
+    cv.getContext('2d').drawImage(img, x * sx, y * sy, w * sx, h * sy, 0, 0, cv.width, cv.height);
+    return cv.toDataURL('image/jpeg', .85);
+  };
+  const s = Math.min(1, 900 / Math.max(mat.w, mat.h)), cv = document.createElement('canvas');
+  cv.width = Math.round(mat.w * s); cv.height = Math.round(mat.h * s);
+  const g = cv.getContext('2d'); g.drawImage(img, 0, 0, cv.width, cv.height);
+  const lw = Math.max(2, cv.width / 300), fs = Math.max(13, Math.round(cv.width / 45));
+  els.forEach(({ e, lv }, i) => {
+    if (e.label === '整图') return;
+    const [x, y, w, h] = e.bbox.map(v => v * s), c = lv > 0 ? RPT_LV[lv] : '#8F959E';
+    g.lineWidth = lv > 0 ? lw * 1.5 : lw; g.strokeStyle = c; g.setLineDash(lv > 0 ? [] : [lw * 3, lw * 2]);
+    g.strokeRect(x + g.lineWidth / 2, y + g.lineWidth / 2, w - g.lineWidth, h - g.lineWidth);
+    const tag = String(i + 1); g.font = `bold ${fs}px sans-serif`; const tw = g.measureText(tag).width + fs * .8;
+    g.fillStyle = c; g.fillRect(x, y, tw, fs * 1.5); g.fillStyle = '#fff'; g.fillText(tag, x + fs * .4, y + fs * 1.1);
+  });
+  return { full: cv.toDataURL('image/jpeg', .9), crops: els.map(({ e }) => crop(e.bbox, 160)) };
+}
+async function exportReport(mat, btn) {
+  btn.disabled = true;
+  try {
+    const ev = evalMat(mat), R = mat.review, now = Date.now();
+    const els = mat.elements.map(e => ({ e, ...evalEl(e, mat) })).sort((a, b) => b.lv - a.lv || b.e.bbox[2] * b.e.bbox[3] - a.e.bbox[2] * a.e.bbox[3]);
+    let pics = null;
+    try { pics = rptImages(mat, await loadImg(mat.src), els); } catch { /* 图片无法读取时仅输出文字报告 */ }
+    const shownLv = (e, lv) => lv >= 0 && !mat.demo && lv === 0 && !e.searchedWeb ? -2 : lv;
+    const flagged = (mat.meta || []).filter(f => f[2] === 'stock' || f[2] === 'author'), other = (mat.meta || []).filter(f => f[2] !== 'stock' && f[2] !== 'author');
+    const legal = R.legal && R.status !== '法务审核中' && R.status !== '已替换' ? R.legal : null;
+    const report = {
+      file: mat.file,
+      subtitle: `${mat.file}${mat.version > 1 ? ` · v${mat.version}` : ''}${mat.demo ? ' · 示例素材（演示数据）' : ''}`,
+      generated: fmtT(now), exporter: actor(),
+      disclaimer: DISCLAIMER, disclaimerSub: '风险等级由算法基于公开网络检索与图像比对生成，可能存在漏检或误报。',
+      info: [['文件名', mat.file + (mat.relativePath ? '\n' + mat.relativePath : '')], ['业务线', lineN(mat)], [MATERIAL_LABELS.party, cName(mat.client)], [MATERIAL_LABELS.purpose, purposeText(mat.purpose)],
+        ['投放渠道', mat.channel], ['投放地域', mat.region], ['计划上线', mat.launch], ['上传人', mat.uploader], ['图片尺寸', `${mat.w} × ${mat.h}`]],
+      verdict: { lv: ev.lv, label: riskLabel(ev.lv), summary: summary(ev), meta: `系统预筛 · 规则 v${mat.ruleVer} · 筛查时间 ${fmtT(mat.scanAt)} · ${mat.engines?.length ? mat.engines.map(k => ENGINES[k]?.n || k).join(' / ') : '本地元数据检查'}` },
+      review: [['审核状态', R.status + (changed(mat) ? '（结论后证据、授权或规则有变化，待法务重新确认）' : '')], ['业务处理人', R.assignee || '未指派'],
+        legal && ['法务结论', `${legal.v}${legal.basis ? `（依据：${legal.basis}）` : ''}${legal.text ? '\n' + lt(legal.text) : ''}\n${legal.by} · ${fmtT(legal.at)}`],
+        ev.sus.length && ['法务认定进度', `${ev.sus.filter(e => e.dec).length} / ${ev.sus.length} 个风险元素已认定`]].filter(Boolean),
+      warnings: [...(mat.warnings?.length ? ['筛查提示：' + mat.warnings.join(' ')] : []), ...(CLIENTS[mat.client].note ? ['数据合规：' + CLIENTS[mat.client].note] : [])],
+      risks: ev.items.map((it, k) => ({ n: k + 1, el: it.e?.label || '图片文件信息', kind: KIND[it.kind][0], lv: it.lv, label: riskLabel(it.lv), text: lt(it.text), remedy: REMEDY[it.remedy][0], dec: it.e?.dec?.v || (it.meta ? '—' : '未认定') })),
+      risksEmpty: ev.lv === -2 ? '筛查覆盖有限，未发现风险点，请人工核对来源和授权。' : '未发现需要处理的风险点。',
+      figure: pics?.full || null,
+      elements: els.map(({ e, lv, items, notes }, i) => {
+        const ms = [...e.matches].sort((a, b) => !!a.dismissed - !!b.dismissed || score(b) - score(a));
+        return {
+          n: i + 1, label: e.label, lv: shownLv(e, lv), lvLabel: riskLabel(shownLv(e, lv)), crop: pics?.crops[i] || null,
+          kinds: [...new Set(items.map(it => KIND[it.kind][0]))].join('、'), sources: e.matches.filter(m => !m.dismissed).length,
+          decShort: e.dec?.v || (lv > 0 ? '未认定' : ''), dec: e.dec ? e.dec.v + (e.dec.note ? '　' + e.dec.note : '') : lv > 0 ? '尚未认定' : '',
+          tags: [e.source === 'manual' ? '人工补框' : e.edited ? '人工修正' : '', e.face ? '检测到真人面部' : '', e.font ? '识别字体：' + e.font.name : '', e.ocr ? 'OCR：' + e.ocr : ''].filter(Boolean),
+          coord: `坐标 [${e.bbox.map(Math.round).join(', ')}]${e.note ? ' · ' + e.note : ''}`,
+          items: items.map(it => ({ lv: it.lv, text: lt(it.text), kind: KIND[it.kind][0], remedy: REMEDY[it.remedy][0] })), notes: notes.map(lt),
+          matches: ms.map(m => {
+            const c = classify(m.url, mat), lic = c.type === 'stock' && imgLic(mat, c.host, m.url), ok = lic && !scopeIssues(lic, mat).length;
+            return {
+              type: TYPE_N[c.type], name: c.name, mt: m.mt, score: score(m), url: m.reference ? '' : m.url, link: m.reference ? '本地参考库：' + m.reference : '',
+              asset: c.type === 'stock' ? assetOf(m.url) || '' : '', eng: mat.demo ? '示例数据' : m.eng || '', at: fmtT(m.evidenceAt || m.snapAt || mat.scanAt), dismissed: !!m.dismissed,
+              note: [lic && `${ok ? '已匹配有效授权' : '授权范围不符'}${can('ledger') ? ' ' + lic.no : ''}（至 ${lic.end}）`, m.dismissed && `已排除：非同一作品${m.dismissed.reason ? '（' + m.dismissed.reason + '）' : ''}`].filter(Boolean).join('；'),
+            };
+          }),
+          empty: ms.length || e.skip || e.font || notes.length ? '' : e.searchedWeb || mat.demo ? '未检索到高度相似来源' : '无已收集的来源证据',
+        };
+      }),
+      meta: [...flagged.map(f => ({ k: f[0], v: f[1], ...(f[2] === 'stock' ? (ev.items.some(i => i.meta && i.text.includes(f[1])) ? { flag: '图库线索', lv: 2 } : { flag: '已匹配有效授权', lv: 0 }) : { flag: '摄影师署名', lv: 1 }) })),
+        ...mat.elements.filter(e => e.ocr).map(e => ({ k: 'OCR 水印文字', v: `「${e.ocr}」`, flag: '图库水印', lv: 2 })), ...other.map(f => ({ k: f[0], v: f[1] }))],
+      footer: '本报告由素材版权雷达（AdSource Radar）自动生成，反映导出时刻的筛查结果与审核状态；不包含操作记录。',
+    };
+    const response = await fetch('/api/report', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Radar-Token': apiToken }, body: JSON.stringify(report) });
+    if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || '本地服务未能生成 PDF');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(await response.blob());
+    a.download = `素材分析报告_${mat.file.replace(/\.[^.]+$/, '')}_${fmtD(now)}.pdf`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast(pics ? '已导出 PDF 分析报告' : '已导出 PDF 分析报告（素材图片无法嵌入）');
+  } catch (err) {
+    toast('导出失败：' + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 /* ================= 上传与筛查队列 ================= */
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const imageType = file => /^(image\/jpeg|image\/png)$/.test(file.type) ? file.type :
@@ -1461,6 +1551,7 @@ document.addEventListener('click', ev => {
     addFiles(entries, ctx);
   }
   else if (a === 'csv') exportCSV();
+  else if (a === 'report' && mat?.status === 'done' && canSee(mat)) exportReport(mat, t);
   else if (a === 'lkind') { state.ledgerKind = t.dataset.k; render(); }
   else if (a === 'lic-new') openLicModal({}, '录入授权', '填写授权信息和授权凭证。', l => toast(`已录入 ${l.no}`));
   else if (a === 'lic-renew' && can('ledger')) {

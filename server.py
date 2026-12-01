@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
 MAX_IMAGE = 20 * 1024 * 1024
 MAX_STATE = 64 * 1024 * 1024
+MAX_REPORT = 32 * 1024 * 1024
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/examples.js": ("examples.js", "text/javascript; charset=utf-8"),
           "/styles.css": ("styles.css", "text/css; charset=utf-8")}
@@ -195,6 +196,9 @@ class Handler(BaseHTTPRequestHandler):
                 atomic(raw_path, data)
                 atomic(preview_path, jpeg(image, 1800))
             return self.response({"key": sha, "src": f"/image/{sha}", "w": image.width, "h": image.height})
+        if method == "POST" and path == "/api/report":
+            from radar.report import build_pdf  # 仅导出报告时加载 reportlab
+            return self.reply(build_pdf(self.body(MAX_REPORT)), "application/pdf")
         if method == "POST" and path in {"/api/analyze", "/api/research"}:
             p = self.body()
             research = path.endswith("research")
