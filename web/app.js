@@ -32,6 +32,7 @@ const PERMS = [
   ['viewAll', '查看全部业务线'],
   ['upload', '上传素材 / 上传替换版本'],
   ['deleteDraft', '删除本人尚未提交法务的素材'],
+  ['withdraw', '撤回法务审核 / 作废已提交过法务的素材'],
   ['fix', '修正证据：排除误报来源、补框、重新检索'],
   ['submit', '提交法务审核'],
   ['replace', '标记需替换'],
@@ -44,8 +45,8 @@ const PERMS = [
   ['log', '查看操作日志'],
 ];
 const GRANT = {
-  audit: new Set(['view', 'upload', 'deleteDraft', 'fix', 'submit', 'replace', 'assign']),
-  ops: new Set(['view', 'upload', 'deleteDraft', 'submit', 'replace', 'assign']),
+  audit: new Set(['view', 'upload', 'deleteDraft', 'withdraw', 'fix', 'submit', 'replace', 'assign']),
+  ops: new Set(['view', 'upload', 'deleteDraft', 'withdraw', 'submit', 'replace', 'assign']),
   design: new Set(['view', 'upload', 'deleteDraft']),
   legal: new Set(['view', 'viewAll', 'fix', 'legal', 'ledger']),
   admin: new Set(['view', 'viewAll', 'rules', 'config', 'members', 'log']),
@@ -147,7 +148,7 @@ function scopeIssues(l, m) {
 const bestLic = (mat, ls) => ls.find(l => !scopeIssues(l, mat).length) || ls[0];
 const imgLic = (mat, host, url) => bestLic(mat, LICENSES.filter(l => l.kind === '图片' && (mat.demo || !l.demo) && l.client === mat.client && l.domain && domMatch(host, l.domain) && assetOf(url) === l.asset));
 const fontLic = (mat, name) => bestLic(mat, LICENSES.filter(l => l.kind === '字体' && (mat.demo || !l.demo) && l.client === mat.client && l.asset === name));
-function licUsage(l) { return materials.filter(m => m.status === 'done' && m.client === l.client && (l.kind === '字体' ? m.elements.some(e => e.font?.name === l.asset) : m.elements.some(e => e.matches.some(x => assetOf(x.url) === l.asset)))); }
+function licUsage(l) { return materials.filter(m => m.status === 'done' && m.review.status !== '已作废' && m.client === l.client && (l.kind === '字体' ? m.elements.some(e => e.font?.name === l.asset) : m.elements.some(e => e.matches.some(x => assetOf(x.url) === l.asset)))); }
 
 /* ================= 风险规则（版本化） ================= */
 const RULES = {
@@ -260,15 +261,19 @@ function summary(ev) {
   return `共 ${ev.items.length} 个风险点${n2 ? `（高风险 ${n2}）` : ''}：` + [buy && `${buy} 项可补购授权`, rep && `${rep} 项建议替换`, ver && `${ver} 项需核实授权`].filter(Boolean).join('，');
 }
 const sigOf = mat => evalMat(mat).items.map(i => i.lv + ':' + i.text).sort().join('|'); // 风险点集合（含各自等级），与顺序无关
-/* 素材状态：所有素材都须经法务审核。待提交法务（业务预筛）→ 法务审核中 → 可投放 / 待补授权 / 需替换（法务结论）→ 已替换（被新版本取代） */
-const RS_C = { '待提交法务': 'blue', '法务审核中': 'purple', '待补授权': 'orange', '需替换': 'red', '可投放': 'green', '已替换': 'gray' };
+/* 素材状态：所有素材都须经法务审核。待提交法务（业务预筛）→ 法务审核中 → 可投放 / 待补授权 / 需替换（法务结论）→ 已替换（被新版本取代）。
+   业务可撤回「法务审核中」的素材（回到待提交法务并标记已撤回）；提交过法务的素材不能删除，只能作废（记录保留）。 */
+const RS_C = { '待提交法务': 'blue', '法务审核中': 'purple', '待补授权': 'orange', '需替换': 'red', '可投放': 'green', '已替换': 'gray', '已作废': 'gray' };
 const CONCLUDED = ['可投放', '待补授权', '需替换']; // 有结论，记录快照
 const changed = m => m.status === 'done' && CONCLUDED.includes(m.review.status) && m.review.snap && (m.review.snap.lv !== evalMat(m).lv || m.review.snap.sig !== sigOf(m));
 const bizOpen = m => m.status === 'done' && ['待提交法务', '待补授权', '需替换'].includes(m.review.status);
 const legalOpen = m => m.status === 'done' && (m.review.status === '法务审核中' || (changed(m) && m.review.by === 'legal'));
+const legalTouched = m => !!(m.review.submit || m.review.legal); // 提交过法务：审核记录须保留
+const withdrawn = m => m.review.status === '待提交法务' && !!m.review.withdrawn;
+const inactive = m => ['已替换', '已作废'].includes(m.review.status);
 const humanFinal = m => m.review.status === '已替换' || (['可投放', '需替换'].includes(m.review.status) && m.review.by === 'legal');
 const expiringLic = l => daysTo(l.end) >= 0 && daysTo(l.end) <= LEDGER_CFG.expiryDays;
-function expiring(m) { return m.status !== 'done' || m.review.status === '已替换' ? [] : LICENSES.filter(l => l.client === m.client && expiringLic(l) && licUsage(l).includes(m)); }
+function expiring(m) { return m.status !== 'done' || inactive(m) ? [] : LICENSES.filter(l => l.client === m.client && expiringLic(l) && licUsage(l).includes(m)); }
 const riskEls = m => evalMat(m).sus;
 const progress = m => { const s = riskEls(m); return { n: s.length, d: s.filter(e => e.dec).length }; };
 
@@ -412,13 +417,14 @@ const cur = () => materials.find(m => m.id === state.cur);
 const rk = (lv, big) => lv < 0 ? `<span class="rk none">${lv === -2 ? '待人工核对' : '处理中'}</span>` : `<span class="rk ${LV[lv]} ${big ? 'big' : ''}">${['●', '▲', '■'][lv]} ${LVN[LV[lv]]}</span>`;
 const lvColor = lv => ['var(--low)', 'var(--mid)', 'var(--high)'][lv] || 'var(--line)';
 const tg = (t, c = '', title = '') => `<span class="tg ${c}" ${title ? `title="${esc(title)}"` : ''}>${t}</span>`;
-const reviewTag = m => tg(m.review.status, RS_C[m.review.status]);
+const withdrawnTag = m => withdrawn(m) ? ' ' + tg('已撤回', 'orange', `${m.review.withdrawn.by} · ${fmtT(m.review.withdrawn.at)}：${m.review.withdrawn.text}`) : '';
+const reviewTag = m => tg(m.review.status, RS_C[m.review.status]) + withdrawnTag(m);
 const DEC_C = { '有风险': 'red', '无风险': 'green' };
 const cName = id => CLIENTS[id]?.name || id;
 const shortC = id => cName(id).replace(/（.*）/, '');
 const lineN = m => LINES[lineOf(m)];
 const lt = t => can('ledger') ? t : String(t).replace(/授权\s?[A-Z]{2,4}-\d{4}-\d{3,4}/g, '授权'); // 业务人员不展示授权台账编号
-const editor = () => can('fix') && cur()?.review.status !== '已替换'; // 可修正证据（排除来源、补框、重新检索）
+const editor = () => can('fix') && !inactive(cur() || { review: {} }); // 可修正证据（排除来源、补框、重新检索）
 
 function cropDiv(mat, reg, size, filter = '') {
   const [x, y, w, h] = reg, s = size / Math.max(w, h);
@@ -464,13 +470,14 @@ const FILTERS = {
   expiring: ['授权即将到期', m => expiring(m).length > 0],
   pass: ['可投放', m => m.status === 'done' && m.review.status === '可投放' && !changed(m)],
   replaced: ['已替换', m => m.review.status === '已替换'],
+  voided: ['已作废', m => m.review.status === '已作废'],
   all: ['全部', () => true],
 };
 const workbenchStatus = status => me.role === 'legal' && status === '法务审核中' ? '待我审核' : status;
 const filterLabel = key => workbenchStatus(FILTERS[key][0]);
 const CARDS = () => me.role === 'legal' ? [['legalq', 'blue'], ['docs', 'mid'], ['expiring', 'mid']] : [['mine', 'blue'], ['legalq', 'blue'], ['expiring', 'mid']];
 const WORKBENCH_HEADINGS = ['素材预览', '文件名', '业务线', MATERIAL_LABELS.party, MATERIAL_LABELS.purpose, '投放渠道', '投放地域', '计划上线日期', '系统预筛等级', '风险类型', '素材审核状态', '业务处理人', '法务审核人'];
-const CHIPS = () => me.role === 'legal' ? ['pass', 'all'] : ['pass', 'replaced', 'all'];
+const CHIPS = () => me.role === 'legal' ? ['pass', 'voided', 'all'] : ['pass', 'replaced', 'voided', 'all'];
 const defaultFilter = () => me.role === 'legal' ? 'legalq' : me.role === 'admin' ? 'all' : 'mine';
 function priority(m) {
   if (m.status !== 'done') return 1e3;
@@ -494,7 +501,7 @@ function renderList() {
   const list = filtered(), purposes = [...new Set(vis.map(m => purposeText(m.purpose)))], lines = myLines(), clients = Object.entries(CLIENTS).filter(([, c]) => lines.includes(c.line));
   const batchActive = batchOn();
   const ck = state.checked; [...ck].forEach(id => { if (!vis.some(m => m.id === id)) ck.delete(id); });
-  const ckm = vis.filter(m => ck.has(m.id)), canSubmit = ckm.filter(m => m.status === 'done' && m.review.status === '待提交法务'), canBulkPass = ckm.filter(m => legalOpen(m) && lvOf(m) === 0);
+  const ckm = vis.filter(m => ck.has(m.id)), canSubmit = ckm.filter(m => m.status === 'done' && m.review.status === '待提交法务'), canBulkPass = ckm.filter(m => legalOpen(m) && lvOf(m) === 0), canDel = ckm.filter(canDeleteDraft);
   $('#app').innerHTML = `
   <div class="pagehead"><h2>素材工作台</h2><div class="sp"></div>
     ${can('upload') ? `<button class="primary" data-act="upload-open">＋ 上传素材筛查</button>` : ''}</div>
@@ -515,6 +522,7 @@ function renderList() {
   ${ck.size ? `<div class="bulk">已选 <b>${ck.size}</b> 条
     ${can('submit') ? `<button class="sm" data-act="bulk-submit" ${canSubmit.length ? '' : 'disabled title="所选中没有「待提交法务」的素材"'}>提交法务审核（${canSubmit.length}）</button>` : ''}
     ${can('legal') ? `<button class="sm ok" data-act="bulk-pass" ${canBulkPass.length ? '' : 'disabled title="所选中没有「待我审核」且预筛无风险点的素材"'}>批量放行无风险点素材（${canBulkPass.length}）</button>` : ''}
+    ${can('deleteDraft') ? `<button class="sm danger" data-act="bulk-delete" ${canDel.length ? `title="仅删除本人上传、尚未提交法务的素材${canDel.length < ck.size ? `；其余 ${ck.size - canDel.length} 条不符合条件，将保留` : ''}"` : 'disabled title="所选中没有可删除的素材：只能删除本人上传、尚未提交法务的素材；提交过法务的请在详情页撤回或作废"'}>删除（${canDel.length}）</button>` : ''}
     ${can('assign') ? `<span class="muted">转交给</span><select data-act="bulk-assign"><option value="">选择处理人…</option>${USERS.filter(u => ['audit', 'ops'].includes(u.role) && u.lines.some(l => myLines().includes(l))).map(u => `<option value="${u.name}">${u.name}（${ROLES[u.role]}）</option>`).join('')}</select>` : ''}
     <span style="flex:1"></span><a data-act="bulk-clear">取消选择</a></div>` : ''}
   <div class="tablewrap work-table"><table>
@@ -530,7 +538,7 @@ function rowHTML(m) {
   const exp = done ? expiring(m) : [];
   const file = `${esc(m.file)} ${m.version > 1 ? tg('v' + m.version, 'blue') : ''} ${m.demo ? tg('示例', 'orange') : ''}`;
   const risks = done ? (Object.keys(kinds).length ? Object.entries(kinds).map(([k, lv]) => `<span class="tg ${KIND[k][1]}"><span class="dotlv" style="background:${lvColor(lv)}"></span>${KIND[k][0]}</span>`).join(' ') : '<span class="muted">—</span>') + (exp.length ? `<small class="sub2" style="color:var(--mid)">⏰ 授权 ${daysTo(exp[0].end)} 天后到期</small>` : '') : '';
-  const status = done ? tg(workbenchStatus(m.review.status), RS_C[m.review.status]) + (changed(m) ? ' ' + tg('⚠ 结论后有变更', 'orange') : '') : '';
+  const status = done ? tg(workbenchStatus(m.review.status), RS_C[m.review.status]) + withdrawnTag(m) + (changed(m) ? ' ' + tg('⚠ 结论后有变更', 'orange') : '') : '';
   const assignee = esc(m.review.assignee || '未指派'), lawyer = esc(m.review.legal?.by.replace(/（.*）/, '') || '');
   return `<tr class="row ${state.checked.has(m.id) ? 'ck' : ''}" data-act="open" data-id="${m.id}">
     <td data-act="noop"><input type="checkbox" aria-label="选择 ${esc(m.file)}" data-act="ck" data-id="${m.id}" ${state.checked.has(m.id) ? 'checked' : ''}></td>
@@ -544,16 +552,32 @@ function rowHTML(m) {
 
 /* ================= 视图：素材详情 ================= */
 function navIds() { const ids = filtered().map(m => m.id); return ids.includes(state.cur) ? ids : visible().map(m => m.id); }
-function canDeleteDraft(m) {
-  if (!can('deleteDraft') || !canSee(m) || m.demo || m.uploaderId !== me.id) return false;
+// 删除：返回 null 表示无此权限（不显示按钮），'' 表示可删除，其余为不可删除的原因（按钮置灰并提示）
+function deleteBlock(m) {
+  if (!can('deleteDraft') || !canSee(m)) return null;
   const r = m.review;
-  return !r.submit && !r.legal && (r.status === '待提交法务' || (r.status === '需替换' && r.by === 'biz'));
+  if (m.demo) return '示例素材用于演示流程，不能删除';
+  if (m.uploaderId !== me.id) return `只能删除本人上传的素材（上传人：${m.uploader}）`;
+  if (r.status === '已作废') return '已作废的素材保留审核记录，不能删除';
+  if (r.status === '已替换') return '已被新版本替换，不能删除';
+  if (legalTouched(m)) return r.status === '法务审核中' ? '已提交法务，不能删除。如不再使用，请先撤回，再作废' : '已提交过法务，审核记录须保留，不能删除。如不再使用，请作废';
+  return r.status === '待提交法务' || (r.status === '需替换' && r.by === 'biz') ? '' : '当前状态不能删除';
+}
+const canDeleteDraft = m => deleteBlock(m) === '';
+// 撤回 / 作废：仅针对提交过法务的素材；未提交过的直接删除
+function withdrawBlock(m) {
+  if (!isBiz() || !can('withdraw') || !canSee(m) || m.review.status !== '法务审核中') return null;
+  return m.elements.some(e => e.status === 'searching') ? '请等待元素检索完成' : '';
+}
+function voidBlock(m) {
+  if (!isBiz() || !can('withdraw') || !canSee(m) || m.status !== 'done' || !legalTouched(m) || inactive(m)) return null;
+  return m.review.status === '法务审核中' ? '法务审核中，请先撤回再作废' : '';
 }
 // 业务侧负责预筛，可投放只能由法务给出。
 function bizGates(m) {
-  if (!isBiz() || !canSee(m) || !(can('submit') || can('replace'))) return null;
+  if (!isBiz() || !canSee(m) || !(can('submit') || can('replace')) || m.review.status === '已作废') return null;
   const s = m.review.status;
-  const wait = m.elements.some(e => e.status === 'searching') ? '请等待元素检索完成' : s === '法务审核中' || legalOpen(m) ? '已提交法务，等待结论' : s === '需替换' ? '需替换：请上传新版本' : s === '可投放' ? '法务已放行' : '当前状态无需操作';
+  const wait = m.elements.some(e => e.status === 'searching') ? '请等待元素检索完成' : s === '法务审核中' || legalOpen(m) ? '已提交法务，等待结论' : s === '需替换' ? '需替换：请上传新版本' : s === '可投放' ? '法务已放行' : s === '已作废' ? '素材已作废' : '当前状态无需操作';
   return {
     submit: !can('submit') ? null : ['待提交法务', '待补授权'].includes(s) && !m.elements.some(e => e.status === 'searching') ? '' : wait,
     replace: !can('replace') ? null : s === '待提交法务' ? '' : wait,
@@ -561,7 +585,7 @@ function bizGates(m) {
 }
 // 法务侧可做的动作
 function legalGates(m) {
-  if (!can('legal')) return null;
+  if (!can('legal') || m.review.status === '已作废') return null;
   const ev = evalMat(m), risky = ev.sus, undec = risky.filter(e => !e.dec), bad = risky.filter(e => e.dec?.v === '有风险');
   const active = legalOpen(m) || (changed(m) && m.review.by === 'legal');
   const no = active ? (m.elements.some(e => e.status === 'searching') ? '请等待正在进行的元素检索' : '') : m.review.status === '待提交法务' ? '业务尚未提交法务审核' : m.review.status === '待补授权' ? '等待业务补齐授权后重新提交' : '当前状态无需法务操作';
@@ -574,9 +598,11 @@ function legalGates(m) {
 }
 function nextHint(m) {
   const lv = lvOf(m), s = m.review.status;
+  if (s === '已作废') return '素材已作废，不再投放；审核记录保留可查。';
   if (me.role === 'legal') return changed(m) && m.review.by === 'legal' ? '结论作出后证据、授权或规则有变化，请重新确认。' : legalOpen(m) ? (lv === 0 ? '系统预筛未发现风险点，核对后可直接放行。' : '逐个认定风险元素（误报请在来源上「排除」），再给出结论。') : '';
   if (legalOpen(m)) return changed(m) && s !== '法务审核中' ? '法务结论作出后证据或规则有变化，请由法务重新确认。' : '已提交法务，等待结论。';
   if (me.role === 'design') return s === '需替换' ? '请替换相关元素后上传新版本，新版本会自动重新筛查。' : s === '待提交法务' && lv > 0 ? '可提前换掉风险元素，再上传新版本自查。' : '';
+  if (withdrawn(m)) return '已撤回法务审核。可修改后重新提交法务；如不再使用，可作废。';
   if (s === '待提交法务') return (lv === 2 ? '预筛为高风险：建议先替换风险元素；如需保留，请提交法务审核并说明情况。' : lv === 1 ? `预筛为中风险：${can('fix') ? '误报来源可先排除，' : ''}已采购的请附采购记录，提交法务审核。` : '预筛未发现风险点。') + '所有素材须经法务审核后方可投放。';
   if (s === '待补授权') return '按法务要求准备授权材料（采购记录 / 授权书），补齐后重新提交法务，由法务录入台账。';
   if (s === '需替换') return '请替换相关元素后上传新版本，新版本会自动重新筛查。';
@@ -586,7 +612,7 @@ function nextHint(m) {
 function renderDetail() {
   const mat = cur();
   if (!mat || !canSee(mat)) { state.view = 'list'; return render(); }
-  const deleteButton = canDeleteDraft(mat) ? '<button type="button" class="danger" data-act="delete-draft">删除</button>' : '';
+  const delWhy = deleteBlock(mat), deleteButton = delWhy === null ? '' : `<button type="button" class="danger" data-act="delete-draft" ${delWhy ? `disabled title="${esc(delWhy)}"` : ''}>删除</button>`;
   if (mat.status === 'failed') {
     $('#app').innerHTML = `<div class="card empty"><b>${esc(mat.file)} 筛查未完成</b><p>${esc(mat.error)}</p><button data-act="back">‹ 返回工作台</button> ${can('upload') ? '<button class="primary" data-act="retry">重新筛查</button>' : ''} ${deleteButton}</div>`;
     return;
@@ -612,6 +638,10 @@ function renderDetail() {
     acts.push(btn('要求补授权', 'legal', lg.docs, '', 'data-v="待补授权"'));
     acts.push(btn('要求替换', 'legal', lg.replace, 'danger', 'data-v="需替换"'));
   }
+  const wd = withdrawBlock(mat), vd = voidBlock(mat);
+  if (wd !== null) acts.push(btn('撤回法务审核', 'biz-withdraw', wd));
+  if (vd !== null) acts.push(btn('作废', 'biz-void', vd, 'danger'));
+  if (deleteButton) acts.push(deleteButton);
   if (can('upload') && ['待提交法务', '需替换'].includes(R.status)) acts.push(`<button class="${R.status === '需替换' ? 'primary' : ''} full" data-act="upload-replace">⇪ 上传替换版本并重新筛查</button>`);
   $('#app').innerHTML = `
   <div class="dhead">
@@ -625,6 +655,8 @@ function renderDetail() {
     <button data-act="nav-mat" data-d="1" ${idx >= ids.length - 1 ? 'disabled' : ''}>下一条 ›</button>
   </div>
   ${changed(mat) ? `<div class="banner warn">⚠️ <b>结论后有变更：</b>「${R.status}」作出时为${riskLabel(R.snap.lv)}，此后证据、授权或规则有变化，当前为${riskLabel(ev.lv)}。请重新确认。</div>` : ''}
+  ${withdrawn(mat) ? `<div class="banner warn">↩️ <div><b>已撤回法务审核</b> · ${esc(R.withdrawn.by)} · ${fmtT(R.withdrawn.at)}<br>${esc(R.withdrawn.text)}</div></div>` : ''}
+  ${R.status === '已作废' && R.void ? `<div class="banner info">🗂 <div><b>素材已作废</b>（原状态：${esc(R.void.from)}） · ${esc(R.void.by)} · ${fmtT(R.void.at)}<br>${esc(R.void.text)}</div></div>` : ''}
   ${R.status === '法务审核中' && R.submit ? `<div class="banner info">⚖️ <div><b>已提交法务审核</b> · ${esc(R.submit.by)} · ${fmtT(R.submit.at)}<br>${esc(R.submit.text)}</div></div>` : ''}
   ${legalBanner}
   ${mat.warnings?.length ? `<div class="banner warn"><div><b>筛查提示：</b>${mat.warnings.map(esc).join(' ')}</div></div>` : ''}
@@ -645,7 +677,7 @@ function renderDetail() {
       <div class="row"><span class="k">状态</span>${reviewTag(mat)}${changed(mat) ? tg('有变更', 'orange') : ''}</div>
       <div class="row"><span class="k">处理人</span>${can('assign') ? `<select data-act="assign">${handlers(lineOf(mat)).map(u => `<option value="${u.name}" ${u.name === R.assignee ? 'selected' : ''}>${u.name}（${ROLES[u.role]}）</option>`).join('')}</select>` : esc(R.assignee || '未指派')}</div>
       ${me.role === 'legal' || pg.d ? `<div class="row"><span class="k">法务认定</span>${pg.n ? `<b>${pg.d} / ${pg.n}</b>&nbsp;<span class="muted">个风险元素</span>` : '<span class="muted">无风险元素</span>'}</div>` : ''}
-      ${acts.length ? `<div class="acts">${acts.join('')}</div>` : `<div class="why">当前身份（${ROLES[me.role]}）只读。</div>`}
+      ${acts.length ? `<div class="acts">${acts.join('')}</div>` : R.status === '已作废' ? '' : `<div class="why">当前身份（${ROLES[me.role]}）只读。</div>`}
       ${hint ? `<div class="why" style="color:var(--sub)">👉 ${esc(hint)}</div>` : ''}
     </div>
   </div>
@@ -674,8 +706,7 @@ function renderDetail() {
     <div class="card">${sel ? evidenceHTML(mat, sel) : '<div class="empty">请在图上选择一个元素</div>'}</div>
   </div>
   <div class="card" style="margin-top:14px"><h3>操作记录 <span class="r muted">全部操作留痕，不可删除 · 共 ${mat.audit.length} 条</span></h3>
-    <ul class="audit">${mat.audit.map(a => `<li><span class="tm">${fmtT(a.at)}</span><span class="who2">${esc(a.by)}</span><span class="ac">${esc(a.act)}</span><span>${esc(a.detail)}</span></li>`).join('')}</ul></div>
-  ${deleteButton ? `<div class="detail-footer">${deleteButton}</div>` : ''}`;
+    <ul class="audit">${mat.audit.map(a => `<li><span class="tm">${fmtT(a.at)}</span><span class="who2">${esc(a.by)}</span><span class="ac">${esc(a.act)}</span><span>${esc(a.detail)}</span></li>`).join('')}</ul></div>`;
   bindStage(mat);
 }
 function boxHTML(mat, e) {
@@ -1354,44 +1385,51 @@ function saveWorkspace() {
   saveTail.catch(() => {});
   return saveTail;
 }
-async function deleteDraft(mat, button) {
-  if (!canDeleteDraft(mat)) return;
-  const index = materials.indexOf(mat);
-  if (index < 0) return;
-  button.disabled = true;
-  const prev = materials.find(m => m.id === mat.prevId && m.review.status === '已替换');
-  let restoreLog;
-  if (prev) {
-    const replacement = prev.audit.find(a => a.act === '已上传替换版本');
-    prev.review.status = replacement?.detail.startsWith('需替换 →') ? '需替换' : '待提交法务';
-    logM(prev, '恢复上一版本', `替换版本 v${mat.version} 已删除，恢复为「${prev.review.status}」`);
-    restoreLog = prev.audit[0];
+function confirmDelete(mats) {
+  mats = mats.filter(canDeleteDraft);
+  if (!mats.length) return;
+  reasonModal(mats.length === 1 ? '删除素材' : `删除 ${mats.length} 条素材`,
+    `以下素材尚未提交法务，删除后将从工作台移除且不可恢复；其操作记录会转存到操作日志。<br>${mats.map(m => esc(m.file)).join('、')}`,
+    '确认删除', r => deleteDrafts(mats, r), { danger: true, optional: true, ph: '删除原因（选填），如：上传错文件、重复上传' });
+}
+async function deleteDrafts(mats, reason = '') {
+  mats = mats.filter(canDeleteDraft);
+  if (!mats.length) return;
+  const undo = [], logs = [];
+  for (const mat of mats) {
+    const index = materials.indexOf(mat);
+    if (index < 0) continue;
+    const prev = materials.find(m => m.id === mat.prevId && m.review.status === '已替换');
+    if (prev) {
+      const replacement = prev.audit.find(a => a.act === '已上传替换版本');
+      prev.review.status = replacement?.detail.startsWith('需替换 →') ? '需替换' : '待提交法务';
+      logM(prev, '恢复上一版本', `替换版本 v${mat.version} 已删除，恢复为「${prev.review.status}」`);
+      const restoreLog = prev.audit[0];
+      undo.push(() => { prev.review.status = '已替换'; prev.audit.splice(prev.audit.indexOf(restoreLog), 1); });
+    }
+    logs.push({ at: Date.now(), by: actor(), obj: mat.file, act: '删除素材', detail: '尚未提交法务' + (reason ? '：' + reason : '') },
+      ...mat.audit.filter(a => a.by !== '系统').map(a => ({ ...a, obj: mat.file })));
+    materials.splice(index, 1);
+    undo.push(() => materials.splice(index, 0, mat));
   }
-  const logs = [{ at: Date.now(), by: actor(), obj: mat.file, act: '删除素材', detail: '尚未提交法务' },
-    ...mat.audit.filter(a => a.by !== '系统').map(a => ({ ...a, obj: mat.file }))];
   CONFIG_LOG.unshift(...logs);
-  materials.splice(index, 1);
   try {
     await saveWorkspace();
   } catch {
-    materials.splice(index, 0, mat);
-    if (prev) {
-      prev.review.status = '已替换';
-      prev.audit.splice(prev.audit.indexOf(restoreLog), 1);
-    }
+    undo.reverse().forEach(f => f());
     for (const log of logs) CONFIG_LOG.splice(CONFIG_LOG.indexOf(log), 1);
     render();
     return;
   }
-  state.checked.delete(mat.id);
-  if (state.cur === mat.id) {
+  mats.forEach(m => state.checked.delete(m.id));
+  if (mats.some(m => m.id === state.cur)) {
     state.cur = null;
     state.sel = null;
     state.draw = false;
     if (state.view === 'detail') go('list');
     else render();
   } else render();
-  toast('素材已删除');
+  toast(mats.length === 1 ? '素材已删除' : `已删除 ${mats.length} 条素材`);
 }
 async function bootstrap() {
   $('#app').innerHTML = '<div class="card empty"><span class="spin"></span> 正在打开本地工作区…</div>';
@@ -1458,7 +1496,7 @@ function bizSubmit(mats) {
   if (!mats.length) return;
   const one = mats.length === 1, mat = mats[0], re = one && mat.review.status === '待补授权';
   reasonModal(re ? '补齐后重新提交法务' : one ? '提交法务审核' : `批量提交法务审核（${mats.length} 条）`, re ? '说明已补充的授权材料，法务将重新给出结论。' : '所有素材都须经法务审核。请说明预筛情况和需要法务判断的问题（如：使用方称已采购、来源能否用于商业投放）。', '提交', r => {
-    mats.forEach(m => { const old = setStatus(m, '法务审核中', 'biz', { submit: { by: actor(), at: Date.now(), text: r } }); logM(m, re ? '重新提交法务' : '提交法务审核', `${old} → 法务审核中：${r}`); });
+    mats.forEach(m => { const again = re || withdrawn(m), old = setStatus(m, '法务审核中', 'biz', { submit: { by: actor(), at: Date.now(), text: r }, withdrawn: null }); logM(m, again ? '重新提交法务' : '提交法务审核', `${old} → 法务审核中：${r}`); });
     toast(`已提交法务 ${mats.length} 条`); state.checked.clear();
   }, { ph: re ? '如：已在台账录入 SS-2026-0101，媒介渠道为 TikTok，授权地区为全球' : '如：使用方称背景图已在视觉中国采购，但未提供授权凭证' });
 }
@@ -1466,6 +1504,20 @@ function bizReplace(mat) {
   reasonModal('标记需替换', '确认不使用当前素材中的风险元素，替换后上传新版本（新版本会自动重新筛查）。', '标记需替换', r => {
     const old = setStatus(mat, '需替换', 'biz'); logM(mat, '标记需替换', `${old} → 需替换：${r}`); toast('已标记需替换');
   }, { danger: true, ph: '写明需替换的元素与原因' });
+}
+function bizWithdraw(mat) {
+  if (withdrawBlock(mat) !== '') return;
+  reasonModal('撤回法务审核', '撤回后素材回到「待提交法务」并标记「已撤回」，从法务待审列表移除。法务已做的元素认定会保留，可修改后重新提交；如不再使用，可再作废。', '确认撤回', r => {
+    const old = setStatus(mat, '待提交法务', 'biz', { withdrawn: { by: actor(), at: Date.now(), text: r } });
+    logM(mat, '撤回法务审核', `${old} → 待提交法务：${r}`); toast('已撤回，素材回到待我处理');
+  }, { ph: '撤回原因（必填），如：客户临时调整画面、活动取消' });
+}
+function bizVoid(mat) {
+  if (voidBlock(mat) !== '') return;
+  reasonModal('作废素材', `「${esc(mat.file)}」提交过法务，审核记录须保留，不能删除。作废后不再投放，从待我处理和默认列表中移除，可在「已作废」中查看，作废后不能恢复。`, '确认作废', r => {
+    const from = mat.review.status, old = setStatus(mat, '已作废', 'biz', { void: { by: actor(), at: Date.now(), text: r, from }, withdrawn: null });
+    logM(mat, '作废素材', `${old} → 已作废：${r}`); toast('素材已作废');
+  }, { danger: true, ph: '作废原因（必填），如：活动取消，不再投放' });
 }
 // 法务结论
 function legalConclude(mat, v) {
@@ -1488,7 +1540,10 @@ document.addEventListener('click', ev => {
   const a = t.dataset.act, mat = cur(), el = mat && mat.elements.find(e => e.id === t.dataset.eid);
   if (a === 'reload') location.reload();
   else if (!ready) return;
-  else if (a === 'delete-draft') deleteDraft(mat, t);
+  else if (a === 'delete-draft') confirmDelete([mat]);
+  else if (a === 'biz-withdraw') bizWithdraw(mat);
+  else if (a === 'biz-void') bizVoid(mat);
+  else if (a === 'bulk-delete') confirmDelete(materials.filter(m => state.checked.has(m.id)));
   else if (a === 'retry' && mat?.status === 'failed' && can('upload') && canSee(mat)) {
     startBatch(); mat.status = 'queued'; batch.total++;
     queue.push({ m: mat, user: me.id }); pump();
