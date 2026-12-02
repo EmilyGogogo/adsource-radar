@@ -72,7 +72,10 @@ const ENGINES = {
   local: { n: '本地检查 / 参考库', zone: '本地' },
   google: { n: 'Google Vision 反搜', zone: '境外' },
   baidu: { n: '百度识图 · 识别补充', zone: '境内' },
+  vcg: { n: '视觉中国官方检索（预留）', zone: '境内' },
+  getty: { n: 'Getty Images 官方检索（预留）', zone: '境外' },
 };
+const DOMESTIC_ENGINES = ['baidu', 'vcg'];  // 限定境内处理的使用方可启用
 const CLIENTS = {
   fizzo: { name: 'Fizzo 饮品（跨境快消）', line: 'kj', domains: ['fizzo-drinks.com'], engines: ['gemini', 'google', 'baidu'], retain: 90, note: '' },
   arcana: { name: 'Arcana（出海手游）', line: 'game', domains: ['playarcana.com'], engines: ['gemini', 'google', 'baidu'], retain: 90, note: '' },
@@ -122,6 +125,16 @@ function classify(url, mat) {
   return hit ? { type: hit[1], name: hit[2], host } : { type: 'other', name: host, host };
 }
 const STOCK_KW = [['gettyimages', 'Getty Images'], ['getty images', 'Getty Images'], ['istock', 'iStock'], ['shutterstock', 'Shutterstock'], ['vcg', '视觉中国'], ['视觉中国', '视觉中国'], ['adobe stock', 'Adobe Stock'], ['alamy', 'Alamy'], ['123rf', '123RF'], ['dreamstime', 'Dreamstime']];
+// 转载站常保留图库原文件名（如 …/shutterstock_2740259327-scaled.jpg）：本机比对确认为同一图片时，据此追溯图库来源
+const STOCK_FILES = [[/shutterstock[_-](\d{6,})/i, 'shutterstock.com', 'Shutterstock'], [/gettyimages[_-](\d{6,})/i, 'gettyimages.com', 'Getty Images'],
+  [/istock(?:photo)?[_-](\d{6,})/i, 'istockphoto.com', 'iStock（Getty 旗下）'], [/adobestock[_-](\d{6,})/i, 'stock.adobe.com', 'Adobe Stock'], [/\b(VCG\d{10,})/i, 'vcg.com', '视觉中国']];
+function stockByFile(m) {
+  for (const u of [m.url, m.imageUrl]) for (const [re, host, name] of STOCK_FILES) {
+    const hit = u && decodeURIComponent(u.split('?')[0]).match(re);
+    if (hit) return { host, name, id: hit[1], src: u };
+  }
+  return null;
+}
 const FREE_FONTS = ['思源黑体', '思源宋体', '阿里巴巴普惠体', '站酷高端黑', 'HarmonyOS Sans'];
 
 /* ================= 授权台账 ================= */
@@ -169,9 +182,11 @@ const RULE_FIELDS = [
 ];
 
 /* ================= 相似度 ================= */
-// 综合相似度 = 0.5·CLIP 语义 + 0.3·pHash 结构 + 0.2·ORB 局部特征（仅作排序与阈值，界面上默认折叠）
+// 实际素材：cmpScore 为服务端 ORB + pHash 比对分（radar/verify.py）；候选图未能下载时退回按匹配类型给出的参考分。
+// 示例素材：综合相似度 = 0.5·CLIP 语义 + 0.3·pHash 结构 + 0.2·ORB 局部特征。
 const phSim = m => 1 - m.ph / 64, orbN = m => Math.min(m.orb / 150, 1);
-const score = m => m.localScore ?? m.fallbackScore ?? Math.round(100 * (0.5 * m.clip + 0.3 * phSim(m) + 0.2 * orbN(m)));
+const score = m => m.localScore ?? m.cmpScore ?? m.fallbackScore ?? Math.round(100 * (0.5 * m.clip + 0.3 * phSim(m) + 0.2 * orbN(m)));
+const scoreName = m => m.cmpScore != null ? '比对分' : m.fallbackScore != null ? '检索参考分' : m.localScore != null ? 'pHash 结构分' : '相似度';
 const SAME = { 完全匹配: '为同一张图片', 局部匹配: '为同一张图片的局部（经裁剪 / 缩放）', 相似图: '高度相似（可能经调色或轻微修改）' };
 
 /* ================= 判定 ================= */
@@ -206,8 +221,18 @@ function evalEl(e, mat, r = ruleOf(mat.ruleVer)) {
       items.push({ lv: 1, kind: 'copyright', remedy: 'verify', m, text: `与本地参考「${m.reference}」的图像结构接近（pHash 距离 ${m.ph}），请核对来源及授权`, csvText: `与本地参考图「${m.reference}」相似，请核对来源和授权` });
       continue;
     }
-    if (!mat.demo && m.mt === '相似图') { notes.push(`${c.name} 仅为视觉相似线索（${s}）`); continue; }
-    const relation = mat.demo ? SAME[m.mt] : `被检索引擎标注为${m.mt}`;
+    if (!mat.demo && m.mt === '相似图' && !m.verified) { notes.push(`${c.name} 仅为视觉相似线索（${s}）`); continue; }
+    const relation = mat.demo ? SAME[m.mt] : m.verified ? '经本机比对确认为同一图片' : `被检索引擎标注为${m.mt}`;
+    const via = !mat.demo && m.verified && c.type !== 'stock' ? stockByFile(m) : null;
+    if (via) {
+      const l = imgLic(mat, via.host, via.src), iss = l ? scopeIssues(l, mat) : [];
+      if (l && !iss.length) { notes.push(`${via.name} 图片 ${l.asset} 已匹配授权 ${l.no}（经「${c.name}」上的转载追溯）`); continue; }
+      const tail = l ? `；虽有授权 ${l.no}，但${iss.join('；')}` : '，未找到对应授权';
+      items.push({ lv: s >= r.H || l ? 2 : s >= r.M ? 1 : 0, kind: 'copyright', remedy: 'buy', m,
+        text: `与「${c.name}」上的图片${relation}（${scoreName(m)} ${s}），其文件名显示来自 ${via.name}（图片 ID ${via.id}）${tail}`,
+        csvText: `疑似使用 ${via.name} 图片 ${via.id}（经转载网站追溯）${tail}` });
+      continue;
+    }
     if (c.type === 'stock') {
       const l = imgLic(mat, c.host, m.url);
       if (l) {
@@ -222,13 +247,13 @@ function evalEl(e, mat, r = ruleOf(mat.ruleVer)) {
     if (c.type === 'stock') { lv = s >= r.H ? 2 : s >= r.M ? 1 : 0; remedy = 'buy'; tail = '，未找到对应授权'; }
     else if (c.type === 'creator') { lv = s >= r.H ? (r.creatorHigh ? 2 : 1) : 0; remedy = 'replace'; tail = '，属个人作品，通常没有公开授权渠道'; }
     else lv = s >= r.H ? 1 : 0;
-    if (lv) items.push({ lv, kind: 'copyright', remedy, m, text: `与${TYPE_N[c.type]}「${c.name}」上的图片${relation}（匹配分 ${s}）${tail}`, csvText: `疑似与「${c.name}」上的图片${m.mt === '局部匹配' ? '局部相同' : m.mt === '完全匹配' ? '相同' : '相似'}${tail}` });
+    if (lv) items.push({ lv, kind: 'copyright', remedy, m, text: `与${TYPE_N[c.type]}「${c.name}」上的图片${relation}（${scoreName(m)} ${s}）${tail}`, csvText: `疑似与「${c.name}」上的图片${m.mt === '局部匹配' ? '局部相同' : m.mt === '完全匹配' ? '相同' : '相似'}${tail}` });
     else if (s >= r.M) notes.push(`${c.name} 相似度 ${s}，未达该来源类型的风险阈值，仅作提示`);
     if (e.label === 'Logo' && s >= r.H) items.push({ lv: 2, kind: 'trademark', remedy: 'replace', m, text: `Logo 与 ${c.host} 上的标识一致，疑似使用他人商标` });
   }
   (e.flags || []).forEach(f => { if (!e.matches.some(m => m.dismissed && m.url.includes(f.host))) items.push({ lv: 2, kind: 'ip', remedy: 'replace', text: f.text }); });
   if (e.face && r.portrait) {
-    const ext = e.matches.filter(m => !m.dismissed && classify(m.url, mat).type !== 'client' && !m.reference && (mat.demo || m.mt === '完全匹配' || m.mt === '局部匹配') && score(m) >= r.M);
+    const ext = e.matches.filter(m => !m.dismissed && classify(m.url, mat).type !== 'client' && !m.reference && (mat.demo || m.verified || m.mt === '完全匹配' || m.mt === '局部匹配') && score(m) >= r.M);
     if (ext.length) items.push({ lv: 2, kind: 'portrait', remedy: 'replace', text: `画面中为真人面部，且同一人像出现在「${classify(ext[0].url, mat).name}」，需核对是否为同一人及是否有肖像授权` });
     else items.push({ lv: 1, kind: 'portrait', remedy: 'verify', text: '画面中为真人面部，需核对模特肖像授权（Model Release）' });
   }
@@ -251,7 +276,7 @@ function evalMat(mat, r = ruleOf(mat.ruleVer)) {
     if (f[2] === 'author') { lv = Math.max(lv, 1); items.push({ lv: 1, kind: 'copyright', remedy: 'verify', meta: true, text: `文件元数据含摄影师署名「${f[1]}」，需核实是否取得授权` }); }
   }
   items.sort((a, b) => b.lv - a.lv);
-  if (!mat.demo && lv === 0 && mat.elements.some(e => !e.searchedWeb)) lv = -2;
+  if (!mat.demo && lv === 0 && mat.elements.some(e => !e.searchedWeb && !e.skip)) lv = -2;
   return { lv, items, sus };
 }
 function summary(ev) {
@@ -533,7 +558,7 @@ function renderList() {
 }
 function rowHTML(m) {
   const done = m.status === 'done', ev = evalMat(m);
-  const st = { failed: '<span class="tg orange">筛查未完成</span>', queued: '<span class="muted">排队中</span>', splitting: '<span class="spin"></span> 元素拆分中', searching: '<span class="spin"></span> 逐元素检索中' }[m.status];
+  const st = { failed: '<span class="tg orange">筛查未完成</span>', queued: '<span class="muted">排队中</span>', splitting: '<span class="spin"></span> 元素拆分中', searching: `<span class="spin"></span> <span data-stage="${esc(m.id)}">${esc(stageText(m.progress))}</span>` }[m.status];
   const kinds = {}; ev.items.forEach(i => { kinds[i.kind] = Math.max(kinds[i.kind] || 0, i.lv); });
   const exp = done ? expiring(m) : [];
   const file = `${esc(m.file)} ${m.version > 1 ? tg('v' + m.version, 'blue') : ''} ${m.demo ? tg('示例', 'orange') : ''}`;
@@ -617,7 +642,7 @@ function renderDetail() {
     $('#app').innerHTML = `<div class="card empty"><b>${esc(mat.file)} 筛查未完成</b><p>${esc(mat.error)}</p><button data-act="back">‹ 返回工作台</button> ${can('upload') ? '<button class="primary" data-act="retry">重新筛查</button>' : ''} ${deleteButton}</div>`;
     return;
   }
-  if (mat.status !== 'done') { $('#app').innerHTML = `<div class="card empty"><div class="i"><span class="spin"></span></div>${esc(mat.file)} 正在处理中…<br><br><button data-act="back">‹ 返回工作台</button> ${deleteButton}</div>`; return; }
+  if (mat.status !== 'done') { $('#app').innerHTML = `<div class="card empty"><div class="i"><span class="spin"></span></div>${esc(mat.file)} ${mat.status === 'searching' ? `<span data-stage="${esc(mat.id)}">${esc(stageText(mat.progress))}</span>` : '正在处理中…'}<br><br><button data-act="back">‹ 返回工作台</button> ${deleteButton}</div>`; return; }
   const ev = evalMat(mat), ro = !editor(), R = mat.review;
   const order = [...mat.elements].sort((a, b) => (b.bbox[2] * b.bbox[3]) - (a.bbox[2] * a.bbox[3]));
   if (!mat.elements.find(e => e.id === state.sel)) state.sel = (ev.sus[0] || mat.elements[0])?.id;
@@ -730,7 +755,7 @@ function evidenceHTML(mat, e) {
     <div class="info">
       <div class="row1"><b style="font-size:16px">${manual ? '' : esc(e.label)}</b>
         ${manual ? `<select data-act="label" data-eid="${e.id}" ${ro ? 'disabled' : ''} title="人工补框的元素请选择类型">${Object.keys(COLORS).map(k => `<option ${k === e.label ? 'selected' : ''}>${k}</option>`).join('')}</select>` : ''}
-        ${ee.lv >= 0 ? (!mat.demo && ee.lv === 0 && !e.searchedWeb ? rk(-2) : rk(ee.lv)) : '<span class="rk none"><span class="spin"></span> 检索中</span>'}
+        ${ee.lv >= 0 ? (!mat.demo && ee.lv === 0 && !e.searchedWeb && !e.skip ? rk(-2) : rk(ee.lv)) : '<span class="rk none"><span class="spin"></span> 检索中</span>'}
         ${manual ? tg('人工补框') : e.edited ? tg('人工修正') : ''}
         ${e.face ? tg('检测到真人面部', 'purple') : ''}
         ${e.font ? tg('识别字体：' + esc(e.font.name), 'line') : ''}
@@ -763,13 +788,13 @@ function matchHTML(mat, e, m) {
     ${mat.demo ? cropDiv(mat, candRegion(mat, e, m), 96, candFilter(m)) : m.reference ? `<img class="match-preview" src="${esc(m.url)}" alt="本地参考图">` : '<div class="match-preview muted">外部来源</div>'}
     <div class="mi">
       <div class="src">${tg(TYPE_N[c.type], TYPE_C[c.type])}<b>${esc(c.name)}</b>${tg(m.mt)}${lic ? tg((ok ? '✓ 已匹配有效授权' : '⚠ 授权范围不符') + (can('ledger') ? ' ' + esc(lic.no) : '') + `（至 ${lic.end}）`, ok ? 'green' : 'orange') : ''}${m.dismissed ? tg('已排除：非同一作品', 'gray') : ''}</div>
-      <div class="plain">${c.type === 'client' ? '来自使用方自有页面' : mat.demo ? '素材中的该元素与此来源' + SAME[m.mt] : m.reference ? '与本地参考的图像结构接近' : '检索引擎返回的匹配候选，需人工核对'}${assetOf(m.url) && c.type === 'stock' ? `，图片 ID <b>${assetOf(m.url)}</b>` : ''}</div>
+      <div class="plain">${c.type === 'client' ? '来自使用方自有页面' : mat.demo ? '素材中的该元素与此来源' + SAME[m.mt] : m.reference ? '与本地参考的图像结构接近' : m.verified ? '本机比对确认与该候选为同一图片，需人工核对授权' : m.cmpScore != null ? '检索引擎返回的候选，本机比对未确认为同一图片' : '检索引擎返回的匹配候选，需人工核对'}${assetOf(m.url) && c.type === 'stock' ? `，图片 ID <b>${assetOf(m.url)}</b>` : ''}</div>
       <a class="url" href="${esc(m.url)}" target="_blank" rel="noopener" title="${esc(m.url)}">🔗 ${esc(m.url)}</a>
       ${!mat.demo && m.imageUrl && m.imageUrl !== m.url ? `<a class="url" href="${esc(m.imageUrl)}" target="_blank" rel="noopener">查看候选原图</a>` : ''}
       <div class="snap">${mat.demo ? '示例快照' : esc(m.eng)} · ${fmtT(m.evidenceAt || snapAt)} · <button class="sm" data-act="snap" data-eid="${e.id}" data-i="${i}">${mat.demo ? '查看示例' : '查看检索记录'}</button></div>
       ${c.type !== 'client' && !ok ? `<div class="mrow">${m.dismissed ? `<span>${esc(m.dismissed.by)} 于 ${fmtT(m.dismissed.at)} 排除${m.dismissed.reason ? '：' + esc(m.dismissed.reason) : ''}</span>${editor() ? `<button class="sm" data-act="undismiss" data-eid="${e.id}" data-i="${i}">撤销排除</button>` : ''}` : editor() ? `<button class="sm" data-act="dismiss" data-eid="${e.id}" data-i="${i}">✕ 非同一作品（排除此来源）</button>` : ''}</div>` : ''}
     </div>
-    <div class="score"><div class="n" style="color:${col}">${s}</div><div class="l">${m.fallbackScore != null ? '检索参考分' : m.localScore != null ? 'pHash 结构分' : '相似度'}</div></div>
+    <div class="score"><div class="n" style="color:${col}">${s}</div><div class="l">${scoreName(m)}</div></div>
   </div>`;
 }
 
@@ -915,7 +940,7 @@ function renderSources() {
   ${Object.entries(CLIENTS).map(([k, c]) => `<tr><td><b>${esc(c.name)}</b></td><td>${LINES[c.line]}</td>
     <td><div class="dict" style="margin:0 0 6px">${c.domains.map(d => `<span class="chip">${esc(d)}<span class="x" data-act="wl-del" data-c="${k}" data-d="${esc(d)}">×</span></span>`).join('')}</div>
       <div style="display:flex;gap:6px"><input type="text" id="wl-${k}" placeholder="brand.com" style="min-width:0;width:140px"><button class="sm" data-act="wl-add" data-c="${k}">添加</button></div></td>
-    <td>${Object.entries(ENGINES).map(([ek, en]) => `<label style="display:flex;gap:6px;align-items:center;font-size:12px"><input type="checkbox" data-act="eng" data-c="${k}" data-e="${ek}" ${(ek === 'local' || (k === 'lumi' && ek !== 'baidu')) ? 'disabled' : ''} ${(ek === 'local' || ((k !== 'lumi' || ek === 'baidu') && c.engines.includes(ek))) ? 'checked' : ''}>${en.n}${ek !== 'local' && !runtime[ek] ? '（未配置）' : ''} ${tg(en.zone, en.zone === '本地' ? 'green' : 'orange')}</label>`).join('')}</td>
+    <td>${Object.entries(ENGINES).map(([ek, en]) => `<label style="display:flex;gap:6px;align-items:center;font-size:12px"><input type="checkbox" data-act="eng" data-c="${k}" data-e="${ek}" ${(ek === 'local' || (k === 'lumi' && !DOMESTIC_ENGINES.includes(ek))) ? 'disabled' : ''} ${(ek === 'local' || ((k !== 'lumi' || DOMESTIC_ENGINES.includes(ek)) && c.engines.includes(ek))) ? 'checked' : ''}>${en.n}${ek !== 'local' && !runtime[ek] ? '（未配置）' : ''} ${tg(en.zone, en.zone === '本地' ? 'green' : 'orange')}</label>`).join('')}</td>
     <td><select data-act="retain" data-c="${k}">${[30, 90, 180, 365].map(d => `<option value="${d}" ${c.retain === d ? 'selected' : ''}>${d} 天</option>`).join('')}</select></td>
     <td class="muted">${esc(c.note || '—')}</td></tr>`).join('')}</tbody></table></div>
   <div class="note" style="margin-top:10px">云服务需为该客户开启并在本机配置凭据。启用混元时优先由混元拆分，Gemini 可作后备；公网反搜由 Google Vision 提供。百度识图（境内）配置 BAIDU_API_KEY / BAIDU_SECRET_KEY 后补充 Logo 与内容识别，境内限定的客户也可使用。素材保留期用于登记，清理由工作区维护者执行。</div></div>`;
@@ -961,7 +986,7 @@ function showSnap(mat, e, m) {
   if (!mat.demo) {
     openModal(`<h3>检索记录</h3><table class="kv">
       <tr><td>采集时间</td><td>${fmtT(at)}</td></tr><tr><td>检索引擎</td><td>${esc(m.eng)}</td></tr>
-      <tr><td>匹配类型</td><td>${esc(m.mt)}</td></tr><tr><td>评分</td><td>${score(m)} · ${m.reference ? 'pHash 汉明距离 ' + m.ph : '按引擎匹配类型给出的参考分'}</td></tr>
+      <tr><td>匹配类型</td><td>${esc(m.mt)}</td></tr><tr><td>评分</td><td>${score(m)} · ${m.reference ? 'pHash 汉明距离 ' + m.ph : m.cmpScore != null ? `本机 ORB + pHash 比对（ORB 内点 ${m.orb} · 对齐区域 pHash 距离 ${m.ph}）` : '按引擎匹配类型给出的参考分' + (m.cmpError ? '（' + esc(m.cmpError) + '）' : '')}</td></tr>
       <tr><td>来源</td><td style="overflow-wrap:anywhere"><a href="${esc(m.url)}" target="_blank" rel="noopener">${esc(m.url)}</a></td></tr>
       </table><div class="foot"><button class="primary" data-act="close">关闭</button></div>`);
     return;
@@ -1049,7 +1074,7 @@ async function research(mat, e) {
       foreground: mat.elements.filter(e => !['整图', '背景图'].includes(e.label)).map(e => e.bbox) });
     const oldByUrl = new Map(previous.map(m => [m.url, m.dismissed]));
     if (!e.boxChanged) result.matches.forEach(m => { if (oldByUrl.get(m.url)) m.dismissed = oldByUrl.get(m.url); });
-    Object.assign(e, { searchNote: '', boxChanged: false, ...result });
+    Object.assign(e, { searchNote: '', skip: '', boxChanged: false, ...result });
     logM(mat, '重新检索完成', `「${e.label}」· ${e.matches.length} 个候选来源`);
   } catch (error) {
     e.searchNote = error.message;
@@ -1125,7 +1150,7 @@ async function exportReport(mat, btn) {
     const els = mat.elements.map(e => ({ e, ...evalEl(e, mat) })).sort((a, b) => b.lv - a.lv || b.e.bbox[2] * b.e.bbox[3] - a.e.bbox[2] * a.e.bbox[3]);
     let pics = null;
     try { pics = rptImages(mat, await loadImg(mat.src), els); } catch { /* 图片无法读取时仅输出文字报告 */ }
-    const shownLv = (e, lv) => lv >= 0 && !mat.demo && lv === 0 && !e.searchedWeb ? -2 : lv;
+    const shownLv = (e, lv) => lv >= 0 && !mat.demo && lv === 0 && !e.searchedWeb && !e.skip ? -2 : lv;
     const flagged = (mat.meta || []).filter(f => f[2] === 'stock' || f[2] === 'author'), other = (mat.meta || []).filter(f => f[2] !== 'stock' && f[2] !== 'author');
     const legal = R.legal && R.status !== '法务审核中' && R.status !== '已替换' ? R.legal : null;
     const report = {
@@ -1263,14 +1288,45 @@ function startBatch() {
     Object.assign(batch, { total: 0, done: 0, start: Date.now(), doneAt: 0 });
   }
 }
-const batchOn = () => batch.total > 0 && (uploading || batch.done < batch.total);
+const BATCH_LINGER = 6000;  // 完成后保留进度卡片的时长
+const batchOn = () => batch.total > 0 && (uploading || batch.done < batch.total || Date.now() - (batch.doneAt || 0) < BATCH_LINGER);
+// 服务端（/api/progress）报告的当前步骤：排队等待 → 正在拆分元素 → 正在检索并比对来源 n/m
+function stageText(p) {
+  if (!p) return '正在提交筛查';
+  if (p.total) return `${p.stage} ${p.done}/${p.total}`;
+  return p.stage + (p.stageElapsed >= 1 ? `（${Math.floor(p.stageElapsed)} 秒）` : '');
+}
+// 单张进度：拆分阶段按 9 秒上限推进前一半，检索阶段按已完成元素推进后一半
+function stageFrac(p) {
+  if (!p || p.stage === '排队等待') return 0;
+  if (p.total) return 0.5 + 0.5 * p.done / p.total;
+  return 0.5 * Math.min(p.stageElapsed / 9, 0.95);
+}
+const fmtSec = sec => sec >= 60 ? `${Math.floor(sec / 60)}分${String(sec % 60).padStart(2, '0')}秒` : `${sec}秒`;
 function batchHTML() {
-  const pct = batch.total ? Math.round(batch.done / batch.total * 100) : 0;
-  const sec = Math.max(0, Math.floor((Date.now() - batch.start) / 1000));
-  const el = sec >= 60 ? `${Math.floor(sec / 60)}分${String(sec % 60).padStart(2, '0')}秒` : `${sec}秒`;
+  const active = materials.filter(m => m.status === 'searching');
+  const finished = batch.done >= batch.total && !uploading;
+  const pct = finished ? 100 : batch.total ? Math.min(99, Math.floor((batch.done + active.reduce((a, m) => a + stageFrac(m.progress), 0)) / batch.total * 100)) : 0;
+  const sec = Math.max(0, Math.floor(((finished && batch.doneAt ? batch.doneAt : Date.now()) - batch.start) / 1000));
   const wait = batch.total - batch.done - running;
-  return `<div style="display:flex;justify-content:space-between;font-size:13px"><b>批量筛查进度 · ${pct}%</b><span class="muted">已完成 ${batch.done}/${batch.total}${running ? ` · 筛查中 ${running}` : ''}${wait > 0 ? ` · 排队 ${wait}` : ''}${uploading ? ' · 上传中' : ''} · 已用时 ${el}</span></div>
-    <div class="bar"><i style="width:${pct}%"></i></div>`;
+  const title = finished ? (batch.total > 1 ? '批量筛查完成' : '筛查完成') : (batch.total > 1 ? '批量筛查进度' : '筛查进度');
+  const rows = active.slice(0, 4).map(m => `<div class="muted" style="font-size:12px;display:flex;gap:8px;margin-top:4px"><span class="spin"></span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.file)}</span><span>${esc(stageText(m.progress))}</span></div>`).join('');
+  return `<div style="display:flex;justify-content:space-between;font-size:13px"><b>${title} · ${pct}%</b><span class="muted">已完成 ${batch.done}/${batch.total}${running ? ` · 筛查中 ${running}` : ''}${wait > 0 ? ` · 排队 ${wait}` : ''}${uploading ? ' · 上传中' : ''} · ${finished ? '用时' : '已用时'} ${fmtSec(sec)}</span></div>
+    <div class="bar"><i style="width:${pct}%"></i></div>${finished ? '' : rows}${active.length > 4 ? `<div class="muted" style="font-size:12px;margin-top:4px">另有 ${active.length - 4} 张筛查中</div>` : ''}`;
+}
+let progressBusy = false;
+async function pollProgress() {
+  const active = materials.filter(m => m.status === 'searching' && !m.demo);
+  if (progressBusy || !active.length) return;
+  progressBusy = true;
+  try {
+    const data = await api('/api/progress?ids=' + encodeURIComponent(active.map(m => m.id).join(',')));
+    for (const m of active) if (data[m.id]) m.progress = data[m.id];
+  } catch { /* 进度只用于展示，查询失败时保留上一次的状态 */ }
+  finally { progressBusy = false; }
+  for (const m of active) document.querySelectorAll(`[data-stage="${CSS.escape(m.id)}"]`).forEach(n => { n.textContent = stageText(m.progress); });
+  const box = document.getElementById('batch-prog');
+  if (box) box.innerHTML = batchHTML();
 }
 let batchTimer = 0;
 function tickBatch() {
@@ -1281,6 +1337,7 @@ function tickBatch() {
     return;
   }
   if (box) box.innerHTML = batchHTML();
+  pollProgress();
   if (!batchTimer) batchTimer = setInterval(tickBatch, 1000);
 }
 async function addFiles(entries, ctx) {
@@ -1336,6 +1393,7 @@ function pump() {
 async function processOne(m, user) {
   m.status = 'searching';
   delete m.error;
+  delete m.progress;
   render();
   try {
     await saveWorkspace();
@@ -1347,6 +1405,8 @@ async function processOne(m, user) {
     m.status = 'failed';
     m.error = error.message;
     m.audit.unshift(sys(Date.now(), '筛查未完成', m.error));
+  } finally {
+    delete m.progress;  // 仅用于筛查中的展示，不写入工作区
   }
 }
 

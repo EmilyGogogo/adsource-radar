@@ -27,11 +27,23 @@ python3 -m venv .venv
 - **Google Cloud Vision**：为 Google Cloud 项目启用 Vision API，设置 `GoogleVision_API_KEY`（也兼容 `GOOGLE_VISION_API_KEY`，两者同时设置时优先用前者）。服务可读取物体、人脸、Logo 和图库相关 OCR 文字，并逐元素调用 Web Detection。也可以使用下方的 ADC 配置代替 API 密钥。参见 [Vision API：images.annotate](https://docs.cloud.google.com/vision/docs/reference/rest/v1/images/annotate)。
 - **Vertex AI Gemini**：安装 `requirements-cloud.txt`，配置应用默认凭据（ADC），设置 `RADAR_GOOGLE_ADC=1`、`GOOGLE_CLOUD_PROJECT`、`RADAR_GEMINI_MODEL`（项目内可用的 Gemini 模型 ID）。`RADAR_GOOGLE_LOCATION` 默认是 `global`。服务融合 Gemini 语义框和 Vision 检测框。参见 [Vertex AI：generateContent](https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/projects.locations.publishers.models/generateContent)。
 - **百度识图（境内，可选）**：在百度智能云开通图像识别，设置 `BAIDU_API_KEY` 和 `BAIDU_SECRET_KEY`。启用后在拆分阶段补充 Logo 识别框（标注品牌名）和整图内容标签，作为复核线索；不作为来源证据。百度为境内服务，限定境内处理的客户（如 Lumi Beauty）也可使用。百度目前没有开放公网以图搜图接口，来源检索仍由 Google Vision 提供；接口可用后在 `radar/analysis.py` 的 `inspect_element` 来源检索插槽接入。参见 [百度 AI 开放平台 · 图像识别](https://ai.baidu.com/tech/imagerecognition)。
-- **本机人脸检测与背景补全**：如有需要，安装 `requirements-vision-local.txt` 后重启。纯本地模式下可检测正面人脸；有前景框时会生成补全背景并参与检索。
+- **视觉中国 / Getty Images 官方检索（接口已预留，待对接）**：`radar/sources.py` 预留了两家图库的官方以图搜图插槽。设置 `VCG_API_KEY` + `VCG_API_SECRET` 或 `GETTY_API_KEY` + `GETTY_API_SECRET` 后，「来源与客户」中对应引擎显示为已配置；在拿到接口文档并补全请求代码之前，检索时会提示「接口已预留，待对接」。视觉中国为境内服务，限定境内处理的客户也可使用。
+
+## 本机图像比对
+
+依赖中已包含 OpenCV（`opencv-python-headless`），无需额外模型：
+
+- **候选复核（ORB + pHash）**：对每个元素，下载反搜候选图，用 ORB 特征点 + RANSAC 单应性定位元素在候选图中的位置，再把该区域对齐后计算 pHash。比对分 = max(0.6·pHash 相似度 + 0.4·ORB 证据, 0.95·ORB 证据)，ORB 证据要求内点足够多且铺开在元素上（排除同家水印误匹配），替代按匹配类型给出的固定参考分。只比对完全 / 局部匹配（最多 12 个，图库来源优先）；候选图下载失败时保留参考分并注明。
+- **背景单独检索**：有前景框时，去除前景并补全背景（OpenCV inpaint；未装 OpenCV 时用模糊填充）后单独检索。
+- **拆分超时**：混元 / Gemini 元素拆分超过 9 秒（`RADAR_SPLIT_TIMEOUT` 可调）时，改用 Google Vision 的物体、人脸、Logo 框继续筛查，并在结果中提示可补框重检；未启用 Google Vision 时仍等待拆分完成。
+- **筛查进度**：工作台进度卡片和列表实时显示每张图的当前步骤（排队等待 → 正在拆分元素 → 正在检索并比对来源 n/m），完成后保留数秒再收起。
+- **检索范围**：文字 / 水印元素以 OCR 文字为证据，不做以图搜图；落在另一个已检索元素框内（≥85%）的子框随外框一并检索。两类元素都注明了跳过原因，可在详情中「重新检索」单独检索。整图检索与元素拆分同时进行。
+- **转载溯源**：候选来自其他网站、但本机比对确认为同一图片且文件名带图库编号（如 `shutterstock_2740259327.jpg`）时，按对应图库来源判定。
+- 纯本地模式下可检测正面人脸。
 
 ## 当前范围
 
 - 示例素材和授权带有「示例」标签；示例授权不会改变实际素材的结果。
-- Google 返回的是候选来源和匹配分类。实际素材记录来源 URL、采集时间、匹配类型和参考分；原型中的网页截图与可信时间戳仅用于示例。本地参考图库单独展示 pHash 分值，尚未接入云候选的 CLIP / ORB 复算。
+- Google 返回的是候选来源和匹配分类。实际素材记录来源 URL、采集时间、匹配类型和参考分；原型中的网页截图与可信时间戳仅用于示例。云候选经本机 ORB + pHash 比对后给出比对分；CLIP 语义相似度尚未接入。
 - 本地身份切换用于体验工作流，供同一台电脑使用。飞书登录和通知、百度以图搜图来源检索、字体识别及自动保留期清理尚未接入。
 - 这是一套风险筛查工具，素材上线前仍由法务给出结论。

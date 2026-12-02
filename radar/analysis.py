@@ -8,14 +8,16 @@ import os
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from functools import lru_cache
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
-from PIL import Image, ImageOps, IptcImagePlugin
+from PIL import Image, ImageFilter, ImageOps, IptcImagePlugin
+
+from radar import sources, verify
 
 try:
     import cv2
@@ -29,7 +31,7 @@ LABELS = {"产品主体", "人物", "背景图", "Logo", "水印", "文字", "�
 VISUAL_LABELS = sorted(LABELS - {"背景图", "整图", "待标注"})
 STOCK = re.compile(r"getty\s?images|shutterstock|\biStock\b|\bVCG\b|视觉中国|adobe stock|dreamstime|alamy|123rf", re.I)
 RESAMPLE = Image.Resampling.LANCZOS
-NET_LIMIT = threading.BoundedSemaphore(8)
+NET_LIMIT = threading.BoundedSemaphore(16)
 AUTH_LOCK = threading.Lock()
 MATCH_TYPES = {"fullMatchingImages": ("完全匹配", 90), "partialMatchingImages": ("局部匹配", 80),
                "visuallySimilarImages": ("相似图", 60)}
@@ -124,6 +126,7 @@ def enabled():
         "hy4": bool(os.getenv("hy4_API_KEY", "").strip()),
         "baidu": bool(baidu_keys()),
         "opencv": cv2 is not None,
+        **sources.configured(),
     }
 
 
@@ -212,7 +215,7 @@ def hy4(content):
         "thinking": {"type": "disabled"},
         "max_tokens": 2000,
         "stream": False,
-    }, auth=False, bearer=key, timeout=45)
+    }, auth=False, bearer=key, timeout=20)
     return json.loads(data["choices"][0]["message"]["content"])["elements"]
 
 
@@ -363,7 +366,13 @@ def semantic_split(content, w, h, engines, caps):
     return [], warnings, []
 
 
-def split(image, engines):
+# Hy4 / Gemini splitting runs on its own pool so that a slow call can be abandoned (it finishes in the
+# background) instead of holding up the scan.
+SPLIT_POOL = ThreadPoolExecutor(max_workers=8)
+SPLIT_TIMEOUT = float(os.getenv("RADAR_SPLIT_TIMEOUT", "9"))
+
+
+def split(image, engines, progress=lambda *a: None):
     caps = enabled()
     w, h = image.size
     small = image.copy()
@@ -371,10 +380,16 @@ def split(image, engines):
     content = encoded(small)
     discovered, warnings, used = [], [], []
     with ThreadPoolExecutor(max_workers=3) as pool:
-        g = pool.submit(semantic_split, content, w, h, engines, caps)
+        g = SPLIT_POOL.submit(semantic_split, content, w, h, engines, caps)
         bd = pool.submit(baidu_recognize, content) if "baidu" in engines and caps["baidu"] else None
         v = pool.submit(vision, content, ("OBJECT_LOCALIZATION", "FACE_DETECTION", "LOGO_DETECTION", "TEXT_DETECTION")) if "google" in engines and caps["google"] else None
-        discovered, warnings, used = g.result()
+        try:
+            # With Google Vision boxes to fall back on, don't wait more than SPLIT_TIMEOUT for the semantic split.
+            discovered, warnings, used = g.result(timeout=SPLIT_TIMEOUT if v else None)
+        except FutureTimeout:
+            progress("拆分超时，改用 Google Vision 的框")
+            discovered, used = [], []
+            warnings = [f"元素拆分超过 {SPLIT_TIMEOUT:g} 秒，本次改用 Google Vision 的物体 / 人脸框，拆分可能较粗，可在详情中补框后重新检索。"]
         if v:
             try:
                 ann = v.result()
@@ -437,19 +452,67 @@ def split(image, engines):
     return discovered[:14], warnings, used, keywords
 
 
+def background(image, foreground):
+    """The image with foreground boxes filled in, so the background can be searched on its own."""
+    canvas = image.copy()
+    canvas.thumbnail((960, 960), RESAMPLE)
+    sx, sy = canvas.width / image.width, canvas.height / image.height
+    mask = Image.new("L", canvas.size, 0)
+    for a, b, c, d in foreground:
+        mask.paste(255, (int(a*sx), int(b*sy), math.ceil((a+c)*sx), math.ceil((b+d)*sy)))
+    covered = sum(1 for v in mask.getdata() if v) / (canvas.width * canvas.height)
+    if not 0 < covered < .8:
+        return None, ""
+    if cv2 is not None:
+        filled = cv2.inpaint(np.asarray(canvas), np.asarray(mask), 3, cv2.INPAINT_TELEA)
+        return Image.fromarray(filled), "去除前景后检索的补全背景"
+    # Without OpenCV: fill the foreground with a heavily blurred copy of the image (coarser, but still searchable).
+    blurred = canvas.filter(ImageFilter.GaussianBlur(max(canvas.size) / 25))
+    canvas.paste(blurred, (0, 0), mask)
+    return canvas, "去除前景（模糊填充）后检索的背景"
+
+
 def crop_for(image, box, label, foreground):
     x, y, w, h = box
-    if label == "背景图" and cv2 is not None and foreground:
-        canvas = image.copy()
-        canvas.thumbnail((960, 960), RESAMPLE)
-        mask = np.zeros((canvas.height, canvas.width), np.uint8)
-        sx, sy = canvas.width / image.width, canvas.height / image.height
-        for a, b, c, d in foreground:
-            mask[int(b*sy):math.ceil((b+d)*sy), int(a*sx):math.ceil((a+c)*sx)] = 255
-        if 0 < np.count_nonzero(mask) < mask.size * .8:
-            return Image.fromarray(cv2.inpaint(np.asarray(canvas), mask, 3, cv2.INPAINT_TELEA)), "去除前景后检索的补全背景"
+    if label == "背景图" and foreground:
+        filled, note = background(image, foreground)
+        if filled is not None:
+            return filled, note
     pad_x, pad_y = (round(w*.07), round(h*.07)) if label not in {"背景图", "整图"} else (0, 0)
     return image.crop((max(0, x-pad_x), max(0, y-pad_y), min(image.width, x+w+pad_x), min(image.height, y+h+pad_y))), ""
+
+
+def merge(*groups):
+    best = {}
+    for m in (m for group in groups for m in group):
+        if m["url"] not in best or m["fallbackScore"] > best[m["url"]]["fallbackScore"]:
+            best[m["url"]] = m
+    return sorted(best.values(), key=lambda m: -m["fallbackScore"])
+
+
+OCR_LABELS = {"文字", "水印"}
+NESTED = .85  # share of a box inside another searched element at which it is not searched again
+
+
+def plan(elements, w, h):
+    """Mark elements whose reverse search would only repeat or add noise (scan only; manual re-search still runs).
+
+    * Text and watermark crops: their evidence is the OCR text; reverse search returns unrelated look-alikes.
+    * Boxes lying almost entirely inside another searched element (e.g. a detected person inside a photo):
+      the enclosing crop is searched and verified already. Boxes covering most of the image do not count
+      as enclosing, so one oversized box cannot swallow the rest.
+    """
+    searched = []
+    for e in sorted(elements, key=lambda e: -e["bbox"][2] * e["bbox"][3]):
+        if e["label"] in OCR_LABELS:
+            e["skip"] = "文字 / 水印元素以画面文字为证据，未做以图搜图；如需检索可点「重新检索」"
+            continue
+        parent = next((p for p in searched if inside(e["bbox"], p["bbox"]) >= NESTED), None)
+        if parent:
+            e["skip"] = f"位于「{parent['label']}」元素框内，已随该元素一并检索；如需单独检索可点「重新检索」"
+            continue
+        if e["bbox"][2] * e["bbox"][3] < .5 * w * h:
+            searched.append(e)
 
 
 def web_url(raw):
@@ -525,51 +588,82 @@ def references(image, folder):
     return sorted(candidates, key=lambda m: -m["localScore"])[:4], bool(paths)
 
 
-def inspect_element(image, e, engines, folder, foreground=()):
+def inspect_element(image, e, engines, folder, foreground=(), timing=None):
     crop, note = crop_for(image, e["bbox"], e["label"], foreground)
-    matches, local = references(crop, folder)
+    x, y, w, h = e["bbox"]
+    # The element itself, without the search margin, is what candidates are verified against.
+    tight = image.crop((x, y, x+w, y+h)) if e["label"] not in {"背景图", "整图"} else crop
+    local_matches, local = references(crop, folder)
     cloud = "google" in engines and enabled()["google"]
     completed = False
-    warning = ""
+    notes = []
+    web = []
     # 来源检索插槽：百度目前没有开放的公网以图搜图接口，拿到接口后在此并入 matches（eng 填「百度识图」）。
     if cloud:
         try:
-            matches.extend(vision_matches(crop))
+            web = vision_matches(crop)
             completed = True
         except Exception:
-            warning = "Google Vision 反搜失败，可重新检索。"
-    if not cloud:
-        warning = "未执行公开网络反搜。"
-    result = {"matches": matches, "searchedWeb": completed, "searchedLocal": local}
+            notes.append("Google Vision 反搜失败，可重新检索。")
+    else:
+        notes.append("未执行公开网络反搜。")
+    official, official_notes = sources.search(crop, engines)
+    notes.extend(official_notes)
+    matches = merge(official, web)
+    seconds = verify.verify(tight, matches)
+    if timing is not None:
+        timing["cmp"] = timing.get("cmp", 0) + seconds
+    result = {"matches": local_matches + matches, "searchedWeb": completed, "searchedLocal": local}
     if note:
         result["note"] = note
-    if warning:
-        result["searchNote"] = warning
+    if notes:
+        result["searchNote"] = " ".join(notes)
     return result
 
 
-def scan(data, image, engines, folder):
+def scan(data, image, engines, folder, progress=lambda stage, done=0, total=0: None):
+    """Split, search and verify one image. ``progress(stage, done, total)`` reports the current step."""
     start = time.monotonic()
     meta = metadata(data)
-    els, warnings, used, keywords = split(image, engines)
-    foreground = [e["bbox"] for e in els]
-    els.insert(0, element("整图", [0, 0, *image.size], **({"note": "百度识图内容识别：" + "、".join(keywords)} if keywords else {})))
-    if foreground and cv2 is not None:
-        els.insert(1, element("背景图", [0, 0, *image.size]))
-    split_end = time.monotonic()
+    timing, timing_lock = {}, threading.Lock()
+    foreground = []
+    count = {"done": 0, "total": 0}
 
     def search(e):
-        return {**e, **inspect_element(image, e, engines, folder, foreground)}
+        if e.get("skip"):
+            return {**e, "searchedWeb": False, "searchedLocal": False}
+        own = {}
+        result = inspect_element(image, e, engines, folder, foreground, own)
+        with timing_lock:
+            timing["cmp"] = timing.get("cmp", 0) + own.get("cmp", 0)
+            count["done"] += 1
+            if count["total"]:
+                progress("正在检索并比对来源", count["done"], count["total"])
+        return {**e, **result}
 
-    with ThreadPoolExecutor(max_workers=4) as exec_pool:
-        els = list(exec_pool.map(search, els))
+    with ThreadPoolExecutor(max_workers=8) as exec_pool:
+        progress("正在拆分元素")
+        # The whole image needs no element boxes, so it is searched while the image is being split.
+        whole = exec_pool.submit(search, element("整图", [0, 0, *image.size]))
+        els, warnings, used, keywords = split(image, engines, progress)
+        split_end = time.monotonic()
+        foreground.extend(e["bbox"] for e in els)
+        plan(els, *image.size)
+        if foreground:
+            els.insert(0, element("背景图", [0, 0, *image.size]))
+        with timing_lock:
+            count["total"] = 1 + sum(not e.get("skip") for e in els)
+            progress("正在检索并比对来源", count["done"], count["total"])
+        els = [whole.result()] + list(exec_pool.map(search, els))
+    if keywords:
+        els[0]["note"] = "百度识图内容识别：" + "、".join(keywords)
     searched_web = any(e["searchedWeb"] for e in els)
     if searched_web and "google" not in used:
         used.append("google")
-    if any(not e["searchedWeb"] for e in els):
+    if any(not e["searchedWeb"] and not e.get("skip") for e in els):
         warnings.append("公开网络反搜未覆盖全部元素，预筛结果仅供人工复核。")
     if any(e["searchedLocal"] for e in els) and "local" not in used:
         used.append("local")
     end = time.monotonic()
     return {"meta": meta, "elements": els, "warnings": warnings, "engines": used,
-            "time": {"split": round(split_end-start, 2), "search": round(end-split_end, 2), "cmp": None, "total": round(end-start, 2)}}
+            "time": {"split": round(split_end-start, 2), "search": round(end-split_end, 2), "cmp": round(timing.get("cmp", 0), 2), "total": round(end-start, 2)}}
