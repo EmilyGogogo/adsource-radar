@@ -23,7 +23,7 @@ python3 -m venv .venv
 
 配置凭据后重启服务。云调用可能产生费用，筛查前请在「来源与客户」核对该使用方允许使用的引擎。Lumi Beauty 的素材在服务端限定为本地处理。服务发送去除元数据的图片或裁剪图。
 
-- **腾讯混元 Hy4**：在启动服务的终端设置 `hy4_API_KEY`，使用腾讯云 TokenHub 的 API Key。默认调用 `hy4-flash`；可设 `RADAR_HY4_MODEL=hy4` 切换为正式版。启用后优先完成元素框选；Gemini 如已启用且有凭据，可在混元调用失败时补位。混元返回的可见文字作为复核线索展示。参见 [腾讯云 TokenHub 混元调用指南](https://cloud.tencent.com/document/product/1823/132252)。
+- **腾讯混元 HY4-Flash**：在启动服务的终端设置 `hy4_API_KEY`，使用腾讯云 TokenHub 的 API Key。默认调用 `hy4-flash`，界面显示「腾讯混元 HY4-Flash」；可设 `RADAR_HY4_MODEL=hy4` 切换为正式版，界面随之显示「腾讯混元 HY4」。启用后优先完成元素框选；Gemini 如已启用且有凭据，可在混元调用失败时补位。混元返回的可见文字作为复核线索展示。参见 [腾讯云 TokenHub 混元调用指南](https://cloud.tencent.com/document/product/1823/132252)。
 - **Google Cloud Vision**：为 Google Cloud 项目启用 Vision API，设置 `GoogleVision_API_KEY`（也兼容 `GOOGLE_VISION_API_KEY`，两者同时设置时优先用前者）。服务可读取物体、人脸、Logo 和图库相关 OCR 文字，并逐元素调用 Web Detection。也可以使用下方的 ADC 配置代替 API 密钥。参见 [Vision API：images.annotate](https://docs.cloud.google.com/vision/docs/reference/rest/v1/images/annotate)。
 - **Vertex AI Gemini**：安装 `requirements-cloud.txt`，配置应用默认凭据（ADC），设置 `RADAR_GOOGLE_ADC=1`、`GOOGLE_CLOUD_PROJECT`、`RADAR_GEMINI_MODEL`（项目内可用的 Gemini 模型 ID）。`RADAR_GOOGLE_LOCATION` 默认是 `global`。服务融合 Gemini 语义框和 Vision 检测框。参见 [Vertex AI：generateContent](https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/projects.locations.publishers.models/generateContent)。
 - **百度识图（境内，可选）**：在百度智能云开通图像识别，设置 `BAIDU_API_KEY` 和 `BAIDU_SECRET_KEY`。启用后在拆分阶段补充 Logo 识别框（标注品牌名）和整图内容标签，作为复核线索；不作为来源证据。百度为境内服务，限定境内处理的客户（如 Lumi Beauty）也可使用。百度目前没有开放公网以图搜图接口，来源检索仍由 Google Vision 提供；接口可用后在 `radar/analysis.py` 的 `inspect_element` 来源检索插槽接入。参见 [百度 AI 开放平台 · 图像识别](https://ai.baidu.com/tech/imagerecognition)。

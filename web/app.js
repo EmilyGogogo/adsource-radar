@@ -67,7 +67,7 @@ const opsOf = line => handlers(line)[0]?.name || '未指派';
 
 /* ================= 客户与数据合规 ================= */
 const ENGINES = {
-  hy4: { n: '腾讯混元 Hy4 元素拆分', zone: '云端' },
+  hy4: { n: '腾讯混元 HY4-Flash 元素拆分', zone: '云端' },
   gemini: { n: 'Gemini 元素拆分', zone: '境外' },
   local: { n: '本地检查 / 参考库', zone: '本地' },
   google: { n: 'Google Vision 反搜', zone: '境外' },
@@ -1506,6 +1506,7 @@ async function bootstrap() {
   try {
     const data = await api('/api/workspace');
     ({ token: apiToken, revision, capabilities: runtime } = data);
+    if (runtime.hy4Model === 'hy4') ENGINES.hy4.n = '腾讯混元 HY4 元素拆分';  // 默认 hy4-flash；切换正式版时同步显示
     const work = data.workspace;
     if (work) {
       materials.splice(0, materials.length, ...work.materials);
