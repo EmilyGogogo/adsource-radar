@@ -17,7 +17,7 @@ from xml.etree import ElementTree
 
 from PIL import Image, ImageFilter, ImageOps, IptcImagePlugin
 
-from radar import sources, verify
+from radar import sources, stock, verify
 
 try:
     import cv2
@@ -540,16 +540,21 @@ def vision_matches(image):
         matches[url] = {"url": url, "imageUrl": web_url(img_url), "mt": mt, "fallbackScore": score, "eng": "Google Vision 反搜",
                         "specific": specific, "evidenceAt": round(time.time()*1000)}
 
-    for page in web.get("pagesWithMatchingImages", [])[:12]:
+    for page in web.get("pagesWithMatchingImages", []):
         for field in ("fullMatchingImages", "partialMatchingImages"):
             hits = page.get(field, [])
             if hits:
                 save(page.get("url", ""), hits[0].get("url", ""), field, True)
     for field in MATCH_TYPES:
-        for photo in web.get(field, [])[:8]:
+        for photo in web.get(field, []):
             link = photo.get("url", "")
             save(link, link, field, True)
-    return sorted(matches.values(), key=lambda m: -m["fallbackScore"])[:12]
+    # Hits traced to a stock library (its own page, or a re-hosted copy keeping the asset ID in the file
+    # name) are the evidence that matters most, so they are kept even beyond the usual 12 candidates.
+    ranked = sorted(stock.annotate(list(matches.values())), key=lambda m: -m["fallbackScore"])
+    traced = [m for m in ranked if "library" in m]
+    rest = [m for m in ranked if "library" not in m][:max(0, 12 - len(traced))]
+    return sorted(traced + rest, key=lambda m: -m["fallbackScore"])
 
 
 _DCT = [[math.cos((2*x + 1)*k*math.pi/64) for x in range(32)] for k in range(8)]
