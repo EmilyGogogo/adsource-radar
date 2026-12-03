@@ -15,10 +15,12 @@ from PIL import Image, UnidentifiedImageError
 
 from radar.analysis import (LABELS, PINNED_LOCAL, bounded_box, digest, enabled, image_from,
                             inspect_element, jpeg, scan)
+from radar import video
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
 MAX_IMAGE = 20 * 1024 * 1024
+MAX_VIDEO = 50 * 1024 * 1024
 MAX_STATE = 64 * 1024 * 1024
 MAX_REPORT = 32 * 1024 * 1024
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -193,8 +195,27 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(jpeg(image_from(file.read_bytes()), 1000), "image/jpeg")
         if method == "PUT" and path == "/api/workspace":
             return self.response({"revision": self.server.save(self.body(MAX_STATE))})
+        upload = self.raw(MAX_VIDEO) if method == "POST" and path in {"/api/images", "/api/proofs"} else b""
+        if path == "/api/images" and video.is_video(upload):
+            data = upload
+            sha = digest(data)
+            layout_path = self.server.assets / (sha + ".video.json")
+            if layout_path.exists():
+                layout = json.loads(layout_path.read_text("utf-8"))
+                w, h = Image.open(self.server.assets / (sha + ".sheet.jpg")).size
+            else:
+                sheet, layout = video.prepare(data)
+                w, h = sheet.size
+                atomic(self.server.assets / (sha + ".source"), data)
+                atomic(self.server.assets / (sha + ".sheet.jpg"), video.jpeg_bytes(sheet))
+                atomic(self.server.assets / (sha + ".jpg"), jpeg(sheet, 2400))
+                atomic(layout_path, json.dumps(layout).encode())
+            return self.response({"key": sha, "src": f"/image/{sha}", "w": w, "h": h, "kind": "video",
+                                  "seconds": layout["seconds"], "frames": len(layout["frames"])})
         if method == "POST" and path in {"/api/images", "/api/proofs"}:
-            data = self.raw(MAX_IMAGE)
+            if len(upload) > MAX_IMAGE:
+                raise RequestError("图片超过 20 MB 大小限制", 413)
+            data = upload
             sha = digest(data)
             if path == "/api/proofs":
                 if data.startswith(b"%PDF-"):
@@ -227,8 +248,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.report(material, "排队等待")
             try:
                 with self.server.work_lock:
-                    data = (self.server.assets / (key + ".source")).read_bytes()
-                    image = image_from(data)
+                    layout_path = self.server.assets / (key + ".video.json")
+                    if layout_path.exists():
+                        # Videos are screened and re-searched on the keyframe sheet; boxes are sheet coordinates.
+                        image = image_from((self.server.assets / (key + ".sheet.jpg")).read_bytes())
+                        layout = json.loads(layout_path.read_text("utf-8"))
+                        if not research:
+                            return self.response(video.scan_video(image, layout, engines, self.server.references,
+                                                                  lambda *a: self.server.report(material, *a)))
+                    else:
+                        layout = None
+                        data = (self.server.assets / (key + ".source")).read_bytes()
+                        image = image_from(data)
                     if not research:
                         return self.response(scan(data, image, engines, self.server.references,
                                                   lambda *a: self.server.report(material, *a)))
@@ -242,6 +273,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not bbox or label not in LABELS:
                         raise RequestError("元素框或类型无效")
                     boxes = [b for b in (box(values) for values in p.get("foreground", [])[:14]) if b]
+                    if layout:
+                        image, bbox, boxes = video.in_frame(image, layout, bbox, boxes)
                     return self.response(inspect_element(image, {"label": label, "bbox": bbox}, engines, self.server.references, boxes))
             finally:
                 if not research:
