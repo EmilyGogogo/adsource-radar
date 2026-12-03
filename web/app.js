@@ -561,7 +561,7 @@ function rowHTML(m) {
   const st = { failed: '<span class="tg orange">筛查未完成</span>', queued: '<span class="muted">排队中</span>', splitting: '<span class="spin"></span> 元素拆分中', searching: `<span class="spin"></span> <span data-stage="${esc(m.id)}">${esc(stageText(m.progress))}</span>` }[m.status];
   const kinds = {}; ev.items.forEach(i => { kinds[i.kind] = Math.max(kinds[i.kind] || 0, i.lv); });
   const exp = done ? expiring(m) : [];
-  const file = `${esc(m.file)} ${m.version > 1 ? tg('v' + m.version, 'blue') : ''} ${m.demo ? tg('示例', 'orange') : ''}`;
+  const file = `${esc(m.file)} ${m.kind === 'video' ? tg(`视频 ${Math.round(m.seconds)}s`, 'blue') : ''} ${m.version > 1 ? tg('v' + m.version, 'blue') : ''} ${m.demo ? tg('示例', 'orange') : ''}`;
   const risks = done ? (Object.keys(kinds).length ? Object.entries(kinds).map(([k, lv]) => `<span class="tg ${KIND[k][1]}"><span class="dotlv" style="background:${lvColor(lv)}"></span>${KIND[k][0]}</span>`).join(' ') : '<span class="muted">—</span>') + (exp.length ? `<small class="sub2" style="color:var(--mid)">⏰ 授权 ${daysTo(exp[0].end)} 天后到期</small>` : '') : '';
   const status = done ? tg(workbenchStatus(m.review.status), RS_C[m.review.status]) + withdrawnTag(m) + (changed(m) ? ' ' + tg('⚠ 结论后有变更', 'orange') : '') : '';
   const assignee = esc(m.review.assignee || '未指派'), lawyer = esc(m.review.legal?.by.replace(/（.*）/, '') || '');
@@ -671,7 +671,7 @@ function renderDetail() {
   $('#app').innerHTML = `
   <div class="dhead">
     <button data-act="back">‹ 返回工作台</button>
-    <div><h2>${esc(mat.file)} ${mat.version > 1 ? tg('v' + mat.version, 'blue') : ''} ${mat.demo ? tg('示例', 'orange') : ''}</h2>
+    <div><h2>${esc(mat.file)} ${mat.kind === 'video' ? tg(`视频 ${Math.round(mat.seconds)}s · 关键帧 ${mat.video?.frames.length ?? ''}`, 'blue') : ''} ${mat.version > 1 ? tg('v' + mat.version, 'blue') : ''} ${mat.demo ? tg('示例', 'orange') : ''}</h2>
       <div class="meta">${esc(lineN(mat))} · ${MATERIAL_LABELS.party}：${esc(cName(mat.client))} · ${esc(mat.channel)} · ${esc(mat.region)} · 计划 ${mat.launch} 上线 · ${MATERIAL_LABELS.purpose}：${esc(purposeText(mat.purpose))} · 上传人 ${esc(mat.uploader)}</div></div>
     <div class="sp"></div>
     <button data-act="report" title="下载本素材的风险分析报告（PDF，不含操作记录）">⤓ 导出分析报告</button>
@@ -1207,21 +1207,23 @@ async function exportReport(mat, btn) {
 }
 
 /* ================= 上传与筛查队列 ================= */
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024, MAX_VIDEO_BYTES = 50 * 1024 * 1024;
+const videoType = file => /^video\/(mp4|quicktime)$/.test(file.type) || /\.(mp4|mov)$/i.test(file.name);
+const uploadable = file => file.size > 0 && (imageType(file) ? file.size <= MAX_IMAGE_BYTES : videoType(file) && file.size <= MAX_VIDEO_BYTES);
 const imageType = file => /^(image\/jpeg|image\/png)$/.test(file.type) ? file.type :
   (!file.type || file.type === 'application/octet-stream') ? (/\.jpe?g$/i.test(file.name) ? 'image/jpeg' : /\.png$/i.test(file.name) ? 'image/png' : '') : '';
 let pendingFiles = [], uploadCtx = null;
 const activeUploadZone = () => $('#modal').classList.contains('hidden') ? null : $('#u-drop');
 function updateUploadSelection(entries, failed = 0, folders = 0) {
-  pendingFiles = entries.filter(({ file }) => imageType(file) && file.size > 0 && file.size <= MAX_IMAGE_BYTES);
+  pendingFiles = entries.filter(({ file }) => uploadable(file));
   const tooMany = uploadCtx && pendingFiles.length > 1;
   if (tooMany) pendingFiles = [];
   const skipped = tooMany ? 0 : entries.length - pendingFiles.length;
   const names = pendingFiles.slice(0, 3).map(({ file, path }) => path || file.name);
-  $('#u-files').textContent = pendingFiles.length ? `已选 ${pendingFiles.length} 张图片：${names.join('、')}${pendingFiles.length > names.length ? '…' : ''}` : '支持 JPG、JPEG 和 PNG 图片，单张不超过 20 MB';
+  $('#u-files').textContent = pendingFiles.length ? `已选 ${pendingFiles.length} 个素材：${names.join('、')}${pendingFiles.length > names.length ? '…' : ''}` : '支持 JPG、PNG 图片（不超过 20 MB）和 60 秒内的 MP4、MOV 短视频（不超过 50 MB）';
   $('#u-err').textContent = [
-    tooMany ? '每个版本只能替换为一张图片。' : !pendingFiles.length ? '未找到可筛查的图片，请重新选择。' : '',
-    skipped ? `已跳过 ${skipped} 个格式不支持或超过 20 MB 的文件。` : '',
+    tooMany ? '每个版本只能替换为一个素材。' : !pendingFiles.length ? '未找到可筛查的图片或视频，请重新选择。' : '',
+    skipped ? `已跳过 ${skipped} 个格式不支持或超过大小限制的文件。` : '',
     failed ? `有 ${failed} 个文件或文件夹未能读取。` : '',
     folders ? '请直接选择替换图片。' : '',
   ].filter(Boolean).join(' ');
@@ -1240,7 +1242,7 @@ function uploadModal(replaceOf = null) {
       <div class="full upload-drop" id="u-drop" role="group" aria-label="选择或拖入素材">
         <strong>${replaceOf ? '把替换图片拖到这里' : '把图片或文件夹拖到这里'}</strong>
         <div class="upload-buttons"><button data-act="u-pick">选择图片</button>${replaceOf ? '' : '<button data-act="u-folder">选择文件夹</button>'}</div>
-        <span class="upload-selection" id="u-files" aria-live="polite">${replaceOf ? '' : '自动包含子文件夹中的图片。'}支持 JPG、JPEG 和 PNG 图片，单张不超过 20 MB</span>
+        <span class="upload-selection" id="u-files" aria-live="polite">${replaceOf ? '' : '自动包含子文件夹中的图片和视频。'}支持 JPG、PNG 图片（不超过 20 MB）和 60 秒内的 MP4、MOV 短视频（不超过 50 MB）</span>
       </div>
       <div class="err full" id="u-err" aria-live="polite"></div>
     </div>
@@ -1353,7 +1355,7 @@ async function addFiles(entries, ctx) {
         const input = await uploadBlob('/api/images', file);
         if (ctx.prev && !materials.includes(ctx.prev)) throw new Error('原素材已删除，请作为新素材上传');
         const m = { id: 'u-' + crypto.randomUUID(), file: file.name, relativePath: path, client: ctx.client, channel: ctx.channel, region: ctx.region, launch: ctx.launch, purpose: ctx.purpose, uploader: uploader.name, uploaderId: uploader.id,
-          src: input.src, asset: input.key, w: input.w, h: input.h, status: 'queued', review: { status: '待提交法务', assignee }, elements: [], meta: [],
+          src: input.src, asset: input.key, w: input.w, h: input.h, ...(input.kind === 'video' ? { kind: 'video', seconds: input.seconds } : {}), status: 'queued', review: { status: '待提交法务', assignee }, elements: [], meta: [],
           ruleVer: RULES.active, engines: [], version: ctx.prev ? ctx.prev.version + 1 : 1, prevId: ctx.prev?.id || null, audit: [], scanAt: Date.now() };
         m.audit.unshift({ at: Date.now(), by, act: ctx.prev ? '上传替换版本' : '上传素材', detail: `${MATERIAL_LABELS.purpose}：${purposeText(ctx.purpose)} · 处理人 ${assignee}${ctx.prev ? ` · 替换 ${ctx.prev.file}（v${ctx.prev.version}）` : ''}` });
         if (ctx.prev) {
@@ -1372,7 +1374,7 @@ async function addFiles(entries, ctx) {
     uploading = false;
     render();
   }
-  toast(accepted ? `已加入 ${accepted} 张图片${skipped ? `；${skipped} 张未加入：${error}` : ''}` : error || '请选择可读取的图片');
+  toast(accepted ? `已加入 ${accepted} 个素材${skipped ? `；${skipped} 个未加入：${error}` : ''}` : error || '请选择可读取的图片或视频');
 }
 function pump() {
   while (running < 4 && queue.length) {
@@ -1662,7 +1664,7 @@ document.addEventListener('click', ev => {
     const entries = pendingFiles; pendingFiles = []; closeModal();
     state.filter = 'mine';
     if (state.view !== 'list') go('list'); else render();
-    toast(`正在读取 ${entries.length} 张图片`);
+    toast(`正在读取 ${entries.length} 个素材`);
     addFiles(entries, ctx);
   }
   else if (a === 'csv') exportCSV();

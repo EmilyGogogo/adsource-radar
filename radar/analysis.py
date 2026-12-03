@@ -372,7 +372,8 @@ SPLIT_POOL = ThreadPoolExecutor(max_workers=8)
 SPLIT_TIMEOUT = float(os.getenv("RADAR_SPLIT_TIMEOUT", "9"))
 
 
-def split(image, engines, progress=lambda *a: None):
+def split(image, engines, progress=lambda *a: None, timeout=SPLIT_TIMEOUT):
+    """``timeout=None`` waits for the semantic split instead of falling back to Google Vision boxes."""
     caps = enabled()
     w, h = image.size
     small = image.copy()
@@ -385,11 +386,11 @@ def split(image, engines, progress=lambda *a: None):
         v = pool.submit(vision, content, ("OBJECT_LOCALIZATION", "FACE_DETECTION", "LOGO_DETECTION", "TEXT_DETECTION")) if "google" in engines and caps["google"] else None
         try:
             # With Google Vision boxes to fall back on, don't wait more than SPLIT_TIMEOUT for the semantic split.
-            discovered, warnings, used = g.result(timeout=SPLIT_TIMEOUT if v else None)
+            discovered, warnings, used = g.result(timeout=timeout if v else None)
         except FutureTimeout:
             progress("拆分超时，改用 Google Vision 的框")
             discovered, used = [], []
-            warnings = [f"元素拆分超过 {SPLIT_TIMEOUT:g} 秒，本次改用 Google Vision 的物体 / 人脸框，拆分可能较粗，可在详情中补框后重新检索。"]
+            warnings = [f"元素拆分超过 {timeout:g} 秒，本次改用 Google Vision 的物体 / 人脸框，拆分可能较粗，可在详情中补框后重新检索。"]
         if v:
             try:
                 ann = v.result()
@@ -621,7 +622,7 @@ def inspect_element(image, e, engines, folder, foreground=(), timing=None):
     return result
 
 
-def scan(data, image, engines, folder, progress=lambda stage, done=0, total=0: None):
+def scan(data, image, engines, folder, progress=lambda stage, done=0, total=0: None, split_timeout=SPLIT_TIMEOUT):
     """Split, search and verify one image. ``progress(stage, done, total)`` reports the current step."""
     start = time.monotonic()
     meta = metadata(data)
@@ -645,7 +646,7 @@ def scan(data, image, engines, folder, progress=lambda stage, done=0, total=0: N
         progress("正在拆分元素")
         # The whole image needs no element boxes, so it is searched while the image is being split.
         whole = exec_pool.submit(search, element("整图", [0, 0, *image.size]))
-        els, warnings, used, keywords = split(image, engines, progress)
+        els, warnings, used, keywords = split(image, engines, progress, split_timeout)
         split_end = time.monotonic()
         foreground.extend(e["bbox"] for e in els)
         plan(els, *image.size)
