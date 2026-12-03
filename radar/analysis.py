@@ -17,7 +17,7 @@ from xml.etree import ElementTree
 
 from PIL import Image, ImageFilter, ImageOps, IptcImagePlugin
 
-from radar import sources, stock, verify
+from radar import feishu, sources, stock, verify
 
 try:
     import cv2
@@ -127,6 +127,7 @@ def enabled():
         "baidu": bool(baidu_keys()),
         "opencv": cv2 is not None,
         **sources.configured(),
+        "feishu": feishu.mode() or False,
     }
 
 

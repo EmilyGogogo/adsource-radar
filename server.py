@@ -2,6 +2,7 @@
 """Run the AdSource Radar local workspace."""
 import argparse
 import json
+import os
 import re
 import secrets
 import sys
@@ -15,7 +16,7 @@ from PIL import Image, UnidentifiedImageError
 
 from radar.analysis import (LABELS, PINNED_LOCAL, bounded_box, digest, enabled, image_from,
                             inspect_element, jpeg, scan)
-from radar import video
+from radar import feishu, video
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
@@ -52,6 +53,8 @@ class RadarServer(ThreadingHTTPServer):
         self.token = secrets.token_urlsafe(24)
         port = self.server_address[1]
         self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        os.environ.setdefault("RADAR_DATA_DIR", str(data_dir))
+        os.environ.setdefault("RADAR_PUBLIC_URL", f"http://127.0.0.1:{port}")
 
     def report(self, material_id, stage, done=0, total=0):
         """Current step of a running scan, read by the web UI's progress bar."""
@@ -234,6 +237,16 @@ class Handler(BaseHTTPRequestHandler):
                 atomic(raw_path, data)
                 atomic(preview_path, jpeg(image, 1800))
             return self.response({"key": sha, "src": f"/image/{sha}", "w": image.width, "h": image.height})
+        if method == "POST" and path == "/api/notify":
+            # 飞书通知插槽：前端在状态流转处调用，未配置时只返回跳过原因，不阻断流程
+            p = self.body()
+            event = str(p.get("event") or "")
+            if event not in feishu.EVENTS:
+                raise RequestError("未知的通知事件")
+            result = feishu.send(event, {k: p.get(k) for k in ("material", "materialId", "actor", "detail", "to")})
+            print(f"[notify] {event} → {result['mode'] or '-'} · {'sent' if result['sent'] else 'skipped'} {result['reason']}",
+                  file=sys.stderr, flush=True)
+            return self.response({"event": event, **result})
         if method == "POST" and path == "/api/report":
             from radar.report import build_pdf  # 仅导出报告时加载 reportlab
             return self.reply(build_pdf(self.body(MAX_REPORT)), "application/pdf")
