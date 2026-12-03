@@ -118,12 +118,21 @@ def vision_api_key():
     return os.getenv("GoogleVision_API_KEY", "").strip() or os.getenv("GOOGLE_VISION_API_KEY", "").strip()
 
 
+def hy4_model():
+    return os.getenv("RADAR_HY4_MODEL", "hy4-flash").strip()
+
+
+def hy4_name():
+    return {"hy4-flash": "腾讯混元 HY4-Flash", "hy4": "腾讯混元 HY4"}.get(hy4_model(), "腾讯混元")
+
+
 def enabled():
     adc = bool(os.getenv("RADAR_GOOGLE_ADC") == "1")
     return {
         "google": bool(vision_api_key() or adc),
         "gemini": bool(adc and os.getenv("GOOGLE_CLOUD_PROJECT") and os.getenv("RADAR_GEMINI_MODEL")),
         "hy4": bool(os.getenv("hy4_API_KEY", "").strip()),
+        "hy4Model": hy4_model(),
         "baidu": bool(baidu_keys()),
         "opencv": cv2 is not None,
         **sources.configured(),
@@ -193,9 +202,9 @@ def gemini(encoded):
 
 def hy4(content):
     key = os.getenv("hy4_API_KEY", "").strip()
-    model = os.getenv("RADAR_HY4_MODEL", "hy4-flash").strip()
+    model = hy4_model()
     if not key or model not in {"hy4-flash", "hy4"}:
-        raise ValueError("Hy4 credentials or model missing")
+        raise ValueError("HY4 credentials or model missing")
     fields = {
         "label": {"type": "string", "enum": VISUAL_LABELS},
         "box": {"type": "array", "items": {"type": "integer"}},
@@ -347,7 +356,7 @@ def semantic_elements(items, w, h, xy_first=False):
 
 def semantic_split(content, w, h, engines, caps):
     warnings = []
-    for key, provider, name in [("hy4", hy4, "腾讯混元 Hy4"), ("gemini", gemini, "Gemini")]:
+    for key, provider, name in [("hy4", hy4, hy4_name()), ("gemini", gemini, "Gemini")]:
         if key not in engines or not caps[key]:
             continue
         try:
