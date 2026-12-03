@@ -940,7 +940,8 @@ function renderSources() {
       <div class="dict">${DICT.filter(d => d[1] === t).map(d => `<span class="chip" title="${esc(d[0])}">${esc(d[2])} <span class="muted">${esc(d[0])}</span><span class="x" data-act="dict-del" data-d="${esc(d[0])}">×</span></span>`).join('')}</div></div>`).join('')}
   </div><div class="card"><h3>新增公共来源</h3>
     <div class="form" style="margin-top:0"><label>域名</label><input type="text" id="d-dom" placeholder="如 unsplash.com"><label>名称</label><input type="text" id="d-name" placeholder="如 Unsplash"><label>类型</label><select id="d-type">${['stock', 'creator', 'news'].map(t => `<option value="${t}">${TYPE_N[t]}</option>`).join('')}</select><span></span><div><button class="primary" data-act="dict-add">添加</button></div></div>
-    <div class="note">Getty Images、Shutterstock、视觉中国为必选覆盖；iStock 归属 Getty。</div></div></div>
+    <div class="note">Getty Images、Shutterstock、视觉中国为必选覆盖；iStock 归属 Getty。</div>
+    <div class="note">飞书通知：${runtime.feishu ? `<span class="yes">接口已接通</span>（${feishuMode()}）：提交法务、法务结论、授权到期时推送` : '<span class="muted">接口已预留，未启用</span>：设置 FEISHU_ENABLED=1 并配置群机器人（FEISHU_WEBHOOK_URL）或应用（FEISHU_APP_ID / FEISHU_APP_SECRET）后即可发送'}。</div></div></div>
   <div class="card" style="margin-top:14px"><h3>客户配置 <span class="r muted">自有域名只对该客户的素材生效；引擎按合同约定，避免未发布素材违规出境</span></h3>
   <div class="tablewrap"><table class="lvtable"><thead><tr><th>客户</th><th>业务线</th><th>自有域名（命中视为客户提供）</th><th>允许使用的引擎</th><th>素材保留期</th><th>备注</th></tr></thead><tbody>
   ${Object.entries(CLIENTS).map(([k, c]) => `<tr><td><b>${esc(c.name)}</b></td><td>${LINES[c.line]}</td>
@@ -952,6 +953,7 @@ function renderSources() {
   <div class="note" style="margin-top:10px">云服务需为该客户开启并在本机配置凭据。启用混元时优先由混元拆分，Gemini 可作后备；公网反搜由 Google Vision 提供。百度识图（境内）配置 BAIDU_API_KEY / BAIDU_SECRET_KEY 后补充 Logo 与内容识别，境内限定的客户也可使用。素材保留期用于登记，清理由工作区维护者执行。</div></div>`;
 }
 
+const feishuMode = () => ({ app: '应用机器人 / 通讯录', webhook: '群机器人' })[runtime.feishu] || '群机器人';
 /* ================= 设置：成员与权限 ================= */
 function renderMembers() {
   $('#app').innerHTML = `<div class="pagehead"><div><h2>成员与权限</h2><p>一套系统按角色授权：业务部门（审核 / 运营 / 设计）按业务线隔离数据，看不到授权台账；法务处理业务提交的中高风险素材并维护授权台账；管理员只管配置与日志，不处理素材</p></div></div>
@@ -1533,9 +1535,20 @@ async function bootstrap() {
     readRoute();
     ready = true;
     render();
+    checkLicenseExpiry();
   } catch (error) {
     $('#app').innerHTML = `<div class="card empty"><b>无法打开本地工作区</b><p>${esc(error.message)}</p><button data-act="reload">重新加载</button></div>`;
   }
+}
+
+// 授权即将到期：开启工作台时检查一次，同一天只提示一次（定时推送由服务端调度，接口同 /api/notify）
+function checkLicenseExpiry() {
+  if (!runtime.feishu || !can('ledger')) return;
+  const due = LICENSES.filter(expiringLic);
+  const key = 'radar-expiry-' + fmtD(Date.now());
+  if (!due.length || sessionStorage.getItem(key)) return;
+  sessionStorage.setItem(key, '1');
+  notifyFeishu('license_expiring', legalNames().join('、'), null, `${due.length} 项授权即将到期：${due.map(l => `${l.no}（${l.end}）`).join('、')}`);
 }
 
 /* ================= 渲染与事件 ================= */
@@ -1553,6 +1566,15 @@ function render() {
 }
 const go = v => { state.view = v; render(); scrollTo(0, 0); };
 const basisSel = opts => `<div class="form" style="grid-template-columns:90px minmax(0,1fr);margin-top:10px"><label>依据</label><select id="rsn-x">${opts.map(o => `<option>${o}</option>`).join('')}</select></div>`;
+/* ================= 飞书通知（接口已预留，配置后生效） ================= */
+// 服务端 radar/feishu.py 决定是否真的发送；未配置时只返回跳过原因，不阻断流程。
+function notifyFeishu(event, to, mat, detail = '') {
+  if (!apiToken) return;
+  api('/api/notify', { event, to, material: mat?.file || '', materialId: mat?.id || '', actor: actor(), detail })
+    .then(r => { if (r.sent && mat) logM(mat, '飞书通知', `${r.mode === 'app' ? '应用机器人' : '群机器人'} → ${to || '群'}：${r.event}`); })
+    .catch(() => {});
+}
+const legalNames = () => USERS.filter(u => u.role === 'legal').map(u => u.name);
 function setStatus(mat, v, by, extra = {}) {
   const old = mat.review.status;
   Object.assign(mat.review, { status: v, by, ...extra });
@@ -1565,6 +1587,7 @@ function bizSubmit(mats) {
   const one = mats.length === 1, mat = mats[0], re = one && mat.review.status === '待补授权';
   reasonModal(re ? '补齐后重新提交法务' : one ? '提交法务审核' : `批量提交法务审核（${mats.length} 条）`, re ? '说明已补充的授权材料，法务将重新给出结论。' : '所有素材都须经法务审核。请说明预筛情况和需要法务判断的问题（如：使用方称已采购、来源能否用于商业投放）。', '提交', r => {
     mats.forEach(m => { const again = re || withdrawn(m), old = setStatus(m, '法务审核中', 'biz', { submit: { by: actor(), at: Date.now(), text: r }, withdrawn: null }); logM(m, again ? '重新提交法务' : '提交法务审核', `${old} → 法务审核中：${r}`); });
+    notifyFeishu('legal_submit', legalNames().join('、'), mats[0], `${mats.length} 条素材待复核`);
     toast(`已提交法务 ${mats.length} 条`); state.checked.clear();
   }, { ph: re ? '如：已在台账录入 SS-2026-0101，媒介渠道为 TikTok，授权地区为全球' : '如：使用方称背景图已在视觉中国采购，但未提供授权凭证' });
 }
@@ -1599,6 +1622,7 @@ function legalConclude(mat, v) {
     const legal = { v, by: actor(), at: Date.now(), text: r, basis: v === '可投放' ? basis : null };
     const old = setStatus(mat, v, 'legal', { legal, basis: legal.basis });
     logM(mat, `法务结论：${v}`, `${old} → ${v}${legal.basis ? `（依据：${legal.basis}）` : ''}${r ? '：' + r : ''}`);
+    notifyFeishu(v === '需替换' ? 'replace_requested' : 'legal_verdict', mat.review.assignee, mat, `${v}${r ? '：' + r : ''}`);
     toast(`已给出结论「${v}」`);
   }, cfg[3]);
 }
