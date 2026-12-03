@@ -129,12 +129,16 @@ const STOCK_KW = [['gettyimages', 'Getty Images'], ['getty images', 'Getty Image
 const STOCK_FILES = [[/shutterstock[_-](\d{6,})/i, 'shutterstock.com', 'Shutterstock'], [/gettyimages[_-](\d{6,})/i, 'gettyimages.com', 'Getty Images'],
   [/istock(?:photo)?[_-](\d{6,})/i, 'istockphoto.com', 'iStock（Getty 旗下）'], [/adobestock[_-](\d{6,})/i, 'stock.adobe.com', 'Adobe Stock'], [/\b(VCG\d{10,})/i, 'vcg.com', '视觉中国']];
 function stockByFile(m) {
+  if (m.library?.via === 'file') return m.library;  // 服务端追溯（radar/stock.py）
   for (const u of [m.url, m.imageUrl]) for (const [re, host, name] of STOCK_FILES) {
     const hit = u && decodeURIComponent(u.split('?')[0]).match(re);
-    if (hit) return { host, name, id: hit[1], src: u };
+    if (hit) return { host, name, id: hit[1], src: u, via: 'file' };
   }
   return null;
 }
+// 疑似来源排序：未排除的在前，按相似度；同分时可追溯到图库（图库页面 / 转载文件名带图库 ID）的在前
+const traced = m => !!(m.library || stockByFile(m));
+const byEvidence = (a, b) => !!a.dismissed - !!b.dismissed || score(b) - score(a) || traced(b) - traced(a);
 const FREE_FONTS = ['思源黑体', '思源宋体', '阿里巴巴普惠体', '站酷高端黑', 'HarmonyOS Sans'];
 
 /* ================= 授权台账 ================= */
@@ -147,6 +151,8 @@ let LICENSES = [
   { no: 'VCG-2025-2210', kind: '图片', vendor: '视觉中国', domain: 'vcg.com', asset: '1099887766', client: 'sonique', use: '商业广告', channels: ['Google Ads'], regions: ['中国大陆'], start: '2025-05-01', end: '2026-04-30', holder: '客户', file: 'VCG-2025-2210.pdf' },
 ].map(l => ({ ...l, demo: true, ...(l.kind === '图片' ? { preview: altThumb(l.no, '背景图'), demoPreview: true } : {}) }));
 const assetOf = url => { try { return (new URL(url).pathname.match(/(?<!\d)\d{8,}(?!\d)/g) || []).pop(); } catch { return undefined; } };
+// 候选的图库图片 ID：优先用服务端从图库页面 / 转载文件名追溯出的编号（radar/stock.py），旧数据退回按链接猜测
+const assetOfMatch = m => m.library?.id || assetOf(m.url);
 function scopeIssues(l, m) {
   const out = [];
   if (l.use !== '商业广告') out.push(`${LICENSE_LABELS.use}为「${l.use}」，不可用于商业广告`);
@@ -159,9 +165,9 @@ function scopeIssues(l, m) {
 }
 // 同一资产可能有多条授权（如先有编辑类、后补购商用），优先取范围相符的那条
 const bestLic = (mat, ls) => ls.find(l => !scopeIssues(l, mat).length) || ls[0];
-const imgLic = (mat, host, url) => bestLic(mat, LICENSES.filter(l => l.kind === '图片' && (mat.demo || !l.demo) && l.client === mat.client && l.domain && domMatch(host, l.domain) && assetOf(url) === l.asset));
+const imgLic = (mat, host, asset) => bestLic(mat, LICENSES.filter(l => l.kind === '图片' && (mat.demo || !l.demo) && l.client === mat.client && l.domain && domMatch(host, l.domain) && asset === l.asset));
 const fontLic = (mat, name) => bestLic(mat, LICENSES.filter(l => l.kind === '字体' && (mat.demo || !l.demo) && l.client === mat.client && l.asset === name));
-function licUsage(l) { return materials.filter(m => m.status === 'done' && m.review.status !== '已作废' && m.client === l.client && (l.kind === '字体' ? m.elements.some(e => e.font?.name === l.asset) : m.elements.some(e => e.matches.some(x => assetOf(x.url) === l.asset)))); }
+function licUsage(l) { return materials.filter(m => m.status === 'done' && m.review.status !== '已作废' && m.client === l.client && (l.kind === '字体' ? m.elements.some(e => e.font?.name === l.asset) : m.elements.some(e => e.matches.some(x => assetOfMatch(x) === l.asset)))); }
 
 /* ================= 风险规则（版本化） ================= */
 const RULES = {
@@ -225,7 +231,7 @@ function evalEl(e, mat, r = ruleOf(mat.ruleVer)) {
     const relation = mat.demo ? SAME[m.mt] : m.verified ? '经本机比对确认为同一图片' : `被检索引擎标注为${m.mt}`;
     const via = !mat.demo && m.verified && c.type !== 'stock' ? stockByFile(m) : null;
     if (via) {
-      const l = imgLic(mat, via.host, via.src), iss = l ? scopeIssues(l, mat) : [];
+      const l = imgLic(mat, via.host, via.id), iss = l ? scopeIssues(l, mat) : [];
       if (l && !iss.length) { notes.push(`${via.name} 图片 ${l.asset} 已匹配授权 ${l.no}（经「${c.name}」上的转载追溯）`); continue; }
       const tail = l ? `；虽有授权 ${l.no}，但${iss.join('；')}` : '，未找到对应授权';
       items.push({ lv: s >= r.H || l ? 2 : s >= r.M ? 1 : 0, kind: 'copyright', remedy: 'buy', m,
@@ -234,7 +240,7 @@ function evalEl(e, mat, r = ruleOf(mat.ruleVer)) {
       continue;
     }
     if (c.type === 'stock') {
-      const l = imgLic(mat, c.host, m.url);
+      const l = imgLic(mat, c.host, assetOfMatch(m));
       if (l) {
         const iss = scopeIssues(l, mat);
         if (!iss.length) { notes.push(`${c.name} 图片 ${l.asset} 已匹配授权 ${l.no}，媒介渠道覆盖 ${mat.channel}，授权地区覆盖 ${mat.region}`); continue; }
@@ -747,7 +753,7 @@ function altThumb(seed, label) {
 }
 function evidenceHTML(mat, e) {
   const ee = evalEl(e, mat), ro = !editor(), lg = legalGates(mat);
-  const ms = [...e.matches].sort((a, b) => !!a.dismissed - !!b.dismissed || score(b) - score(a));
+  const ms = [...e.matches].sort(byEvidence);
   const canBuy = ee.items.some(i => i.remedy === 'buy'), canRep = ee.items.some(i => i.remedy === 'replace') || (ee.lv > 0 && ['背景图', '人物', '装饰元素'].includes(e.label));
   const manual = e.source === 'manual';
   return `<div class="ev-head">
@@ -781,14 +787,14 @@ function evidenceHTML(mat, e) {
     : `<div class="empty"><div class="i">✅</div>${e.searchedWeb || mat.demo ? '未检索到高度相似来源' : '无已收集的来源证据'}</div>`}`;
 }
 function matchHTML(mat, e, m) {
-  const c = classify(m.url, mat), s = score(m), r = ruleOf(mat.ruleVer), lic = c.type === 'stock' && imgLic(mat, c.host, m.url), ok = lic && !scopeIssues(lic, mat).length;
+  const c = classify(m.url, mat), s = score(m), r = ruleOf(mat.ruleVer), lic = c.type === 'stock' && imgLic(mat, c.host, assetOfMatch(m)), ok = lic && !scopeIssues(lic, mat).length;
   const col = m.dismissed ? 'var(--mute)' : c.type === 'client' || ok ? 'var(--low)' : s >= r.H ? (['stock', 'creator'].includes(c.type) ? 'var(--high)' : 'var(--mid)') : s >= r.M ? (c.type === 'stock' ? 'var(--mid)' : 'var(--sub)') : 'var(--mute)';
   const i = e.matches.indexOf(m), snapAt = m.snapAt || mat.scanAt;
   return `<div class="match ${m.dismissed ? 'dis' : ''}">
     ${mat.demo ? cropDiv(mat, candRegion(mat, e, m), 96, candFilter(m)) : m.reference ? `<img class="match-preview" src="${esc(m.url)}" alt="本地参考图">` : '<div class="match-preview muted">外部来源</div>'}
     <div class="mi">
-      <div class="src">${tg(TYPE_N[c.type], TYPE_C[c.type])}<b>${esc(c.name)}</b>${tg(m.mt)}${lic ? tg((ok ? '✓ 已匹配有效授权' : '⚠ 授权范围不符') + (can('ledger') ? ' ' + esc(lic.no) : '') + `（至 ${lic.end}）`, ok ? 'green' : 'orange') : ''}${m.dismissed ? tg('已排除：非同一作品', 'gray') : ''}</div>
-      <div class="plain">${c.type === 'client' ? '来自使用方自有页面' : mat.demo ? '素材中的该元素与此来源' + SAME[m.mt] : m.reference ? '与本地参考的图像结构接近' : m.verified ? '本机比对确认与该候选为同一图片，需人工核对授权' : m.cmpScore != null ? '检索引擎返回的候选，本机比对未确认为同一图片' : '检索引擎返回的匹配候选，需人工核对'}${assetOf(m.url) && c.type === 'stock' ? `，图片 ID <b>${assetOf(m.url)}</b>` : ''}</div>
+      <div class="src">${tg(TYPE_N[c.type], TYPE_C[c.type])}<b>${esc(c.name)}</b>${tg(m.mt)}${!mat.demo && c.type !== 'stock' && m.verified && stockByFile(m) ? tg('追溯至 ' + stockByFile(m).name, 'red') : ''}${lic ? tg((ok ? '✓ 已匹配有效授权' : '⚠ 授权范围不符') + (can('ledger') ? ' ' + esc(lic.no) : '') + `（至 ${lic.end}）`, ok ? 'green' : 'orange') : ''}${m.dismissed ? tg('已排除：非同一作品', 'gray') : ''}</div>
+      <div class="plain">${c.type === 'client' ? '来自使用方自有页面' : mat.demo ? '素材中的该元素与此来源' + SAME[m.mt] : m.reference ? '与本地参考的图像结构接近' : m.verified ? '本机比对确认与该候选为同一图片，需人工核对授权' : m.cmpScore != null ? '检索引擎返回的候选，本机比对未确认为同一图片' : '检索引擎返回的匹配候选，需人工核对'}${assetOfMatch(m) && c.type === 'stock' ? `，图片 ID <b>${esc(assetOfMatch(m))}</b>` : ''}${!mat.demo && c.type !== 'stock' && stockByFile(m) ? `<br>转载文件名显示来自 <b>${esc(stockByFile(m).name)}</b>，图片 ID <b>${esc(stockByFile(m).id)}</b>${m.verified ? '' : '（本机比对未确认为同一图片，仅作线索）'}` : ''}</div>
       <a class="url" href="${esc(m.url)}" target="_blank" rel="noopener" title="${esc(m.url)}">🔗 ${esc(m.url)}</a>
       ${!mat.demo && m.imageUrl && m.imageUrl !== m.url ? `<a class="url" href="${esc(m.imageUrl)}" target="_blank" rel="noopener">查看候选原图</a>` : ''}
       <div class="snap">${mat.demo ? '示例快照' : esc(m.eng)} · ${fmtT(m.evidenceAt || snapAt)} · <button class="sm" data-act="snap" data-eid="${e.id}" data-i="${i}">${mat.demo ? '查看示例' : '查看检索记录'}</button></div>
@@ -993,7 +999,7 @@ function showSnap(mat, e, m) {
   }
   openModal(`<h3>网页快照（证据固化）</h3><div class="muted">此示例展示快照版式，以下页面、哈希与时间戳均为演示数据。</div>
     <div class="browser"><div class="bar2">🔒 <span>${esc(m.url)}</span></div>
-      <div class="pg">${cropDiv(mat, candRegion(mat, e, m), 180, candFilter(m))}<div style="flex:1"><div style="font-weight:600;margin-bottom:10px">${esc(c.name)} · ${esc(c.host)}</div><div class="ln" style="width:90%"></div><div class="ln" style="width:75%"></div><div class="ln" style="width:82%"></div><div class="ln" style="width:40%"></div>${assetOf(m.url) ? `<div class="muted" style="margin-top:10px">图片 ID：${assetOf(m.url)}</div>` : ''}</div></div></div>
+      <div class="pg">${cropDiv(mat, candRegion(mat, e, m), 180, candFilter(m))}<div style="flex:1"><div style="font-weight:600;margin-bottom:10px">${esc(c.name)} · ${esc(c.host)}</div><div class="ln" style="width:90%"></div><div class="ln" style="width:75%"></div><div class="ln" style="width:82%"></div><div class="ln" style="width:40%"></div>${assetOfMatch(m) ? `<div class="muted" style="margin-top:10px">图片 ID：${esc(assetOfMatch(m))}</div>` : ''}</div></div></div>
     <table class="kv" style="margin-top:12px"><tr><td>抓取时间</td><td>${fmtT(at)}（北京时间）</td></tr><tr><td>页面 SHA-256</td><td style="font-family:Menlo,monospace;font-size:11px;word-break:break-all">${hashHex(m.url)}</td></tr>
     <tr><td>可信时间戳</td><td>TSA 证书编号 ${hashHex('tsa' + m.url, 16).toUpperCase()}（演示）</td></tr><tr><td>存档</td><td>截图 PNG + 页面 HTML + 图片原文件</td></tr></table>
     <div class="foot"><button class="primary" data-act="close">关闭</button></div>`);
@@ -1169,7 +1175,7 @@ async function exportReport(mat, btn) {
       risksEmpty: ev.lv === -2 ? '筛查覆盖有限，未发现风险点，请人工核对来源和授权。' : '未发现需要处理的风险点。',
       figure: pics?.full || null,
       elements: els.map(({ e, lv, items, notes }, i) => {
-        const ms = [...e.matches].sort((a, b) => !!a.dismissed - !!b.dismissed || score(b) - score(a));
+        const ms = [...e.matches].sort(byEvidence);
         return {
           n: i + 1, label: e.label, lv: shownLv(e, lv), lvLabel: riskLabel(shownLv(e, lv)), crop: pics?.crops[i] || null,
           kinds: [...new Set(items.map(it => KIND[it.kind][0]))].join('、'), sources: e.matches.filter(m => !m.dismissed).length,
@@ -1178,10 +1184,10 @@ async function exportReport(mat, btn) {
           coord: `坐标 [${e.bbox.map(Math.round).join(', ')}]${e.note ? ' · ' + e.note : ''}`,
           items: items.map(it => ({ lv: it.lv, text: lt(it.text), kind: KIND[it.kind][0], remedy: REMEDY[it.remedy][0] })), notes: notes.map(lt),
           matches: ms.map(m => {
-            const c = classify(m.url, mat), lic = c.type === 'stock' && imgLic(mat, c.host, m.url), ok = lic && !scopeIssues(lic, mat).length;
+            const c = classify(m.url, mat), lic = c.type === 'stock' && imgLic(mat, c.host, assetOfMatch(m)), ok = lic && !scopeIssues(lic, mat).length;
             return {
               type: TYPE_N[c.type], name: c.name, mt: m.mt, score: score(m), url: m.reference ? '' : m.url, link: m.reference ? '本地参考库：' + m.reference : '',
-              asset: c.type === 'stock' ? assetOf(m.url) || '' : '', eng: mat.demo ? '示例数据' : m.eng || '', at: fmtT(m.evidenceAt || m.snapAt || mat.scanAt), dismissed: !!m.dismissed,
+              asset: c.type === 'stock' ? assetOfMatch(m) || '' : !mat.demo && stockByFile(m) ? `${stockByFile(m).name} ${stockByFile(m).id}（转载文件名追溯${m.verified ? '，本机比对确认' : '，未确认'}）` : '', eng: mat.demo ? '示例数据' : m.eng || '', at: fmtT(m.evidenceAt || m.snapAt || mat.scanAt), dismissed: !!m.dismissed,
               note: [lic && `${ok ? '已匹配有效授权' : '授权范围不符'}${can('ledger') ? ' ' + lic.no : ''}（至 ${lic.end}）`, m.dismissed && `已排除：非同一作品${m.dismissed.reason ? '（' + m.dismissed.reason + '）' : ''}`].filter(Boolean).join('；'),
             };
           }),
@@ -1643,8 +1649,10 @@ document.addEventListener('click', ev => {
     if (gate && legalGates(mat)?.[gate] === '') legalConclude(mat, t.dataset.v);
   }
   else if (a === 'link-lic' && el) {
-    const it = evalEl(el, mat).items.find(i => i.remedy === 'buy'), m = it?.m, c = m && classify(m.url, mat);
-    const pre = el.font ? { kind: '字体', vendor: el.font.vendor, asset: el.font.name, client: mat.client } : { kind: '图片', vendor: c?.name.replace(/（.*）/, '') || '', domain: c?.host || '', asset: m ? assetOf(m.url) || '' : '', client: mat.client };
+    const it = evalEl(el, mat).items.find(i => i.remedy === 'buy'), m = it?.m, c0 = m && classify(m.url, mat);
+    // 经转载文件名追溯到图库时，按图库本身预填授权方和域名
+    const via = m && c0.type !== 'stock' && stockByFile(m), c = via ? { name: via.name, host: via.host } : c0;
+    const pre = el.font ? { kind: '字体', vendor: el.font.vendor, asset: el.font.name, client: mat.client } : { kind: '图片', vendor: c?.name.replace(/（.*）/, '') || '', domain: c?.host || '', asset: via ? via.id : m ? assetOfMatch(m) || '' : '', client: mat.client };
     openLicModal(pre, '录入授权', `为「${esc(el.label)}」录入授权凭证。本次投放的媒介渠道为 ${esc(mat.channel)}，授权地区需覆盖 ${esc(mat.region)}。`, l => {
       logM(mat, '录入授权', `${l.no} · ${l.vendor} ${l.asset} · ${l.use} · 媒介渠道：${l.channels.join('、')} · 授权地区：${l.regions.join('、')} · 授权期限：${l.start} 至 ${l.end}`);
       const ok = !scopeIssues(l, mat).length; toast(ok ? '授权已录入，系统已重新核对风险' : '授权已录入，范围与本次投放不符');

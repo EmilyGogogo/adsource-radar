@@ -170,6 +170,8 @@ STOCK_HINTS = ("shutterstock", "gettyimages", "istock", "vcg.com", "cfp.cn", "st
 
 
 def stock_first(m):
+    if m.get("library"):
+        return 0
     text = " ".join(m.get(k) or "" for k in ("url", "imageUrl")).lower()
     return 0 if any(h in text for h in STOCK_HINTS) else 1
 
@@ -179,13 +181,14 @@ def verify(element, matches, strong=12):
 
     Full / partial matches are checked (up to ``strong``, stock libraries first), since those decide the risk
     level. "Similar image" hits are not downloaded: on the calibration set none of them was the same image,
-    and fetching them roughly doubled the search time.
+    and fetching them roughly doubled the search time. The exception is a hit traced to a stock library
+    (radar.stock): a watermarked library preview is often only rated "similar", and there are few of them.
     """
     if not available():
         return 0.0
     start = time.monotonic()
     usable = sorted((m for m in matches if m.get("imageUrl")), key=stock_first)
-    picked = [m for m in usable if m["mt"] != "相似图"][:strong]
+    picked = [m for m in usable if m["mt"] != "相似图" or m.get("library")][:strong]
 
     def one(m):
         try:
